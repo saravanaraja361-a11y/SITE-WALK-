@@ -1,0 +1,2806 @@
+(async function MNSCombinedPLPValidator() {
+ "use strict";
+
+// ======================================================================
+ // M&S COMBINED SCRIPT
+ // Script 1 : PLP relevance validation + filter validation
+ // Script 2 : HTTP 401 main-listing-image check
+ // Script 3 : Content card check (FR / GR -> UK)
+ // Script 4 : New In (FR/GR) vs UK Just Arrived product comparison
+ // One scroll pass -> one product list -> all outputs.
+ //
+ // OUTPUT FILES
+ // 1. MNS_Universal_PLP_Validation_<date>.csv (product relevance)
+ // 2. MNS_Filter_Validation_<date>.csv (filters)
+ // 3. M&S_<Category>_<Subcategory>_HTTP401.csv (only if 401s are found)
+ // 4. MNS_ContentCard_UK_Check_<date>.csv (only on FR/GR pages with content cards)
+ // 5. MNS_NewIn_UK_Product_Comparison.csv (only on FR/GR New In)
+ // Status values:
+ // MATCHED
+ // MISSING_IN_UK (FR/GR New In product, no live UK page)
+ // Present in UK, But Missing in New In (FR/GR New In product, UK page is live)
+ // MISSING_IN_FR / MISSING_IN_GR (UK Just Arrived product, no live FR/GR page)
+ // Present in FR, But Missing in New In (UK Just Arrived product, FR page is live)
+ // Present in GR, But Missing in New In (UK Just Arrived product, GR page is live)
+ // ======================================================================
+
+const CFG = Object.assign({
+ grid: "#product-search-results .row.product-grid, .product-grid, [class*='product-grid'], main",
+ card: ":scope > .gridnumber, [class*='product-card'], [class*='ProductCard'], article, li",
+ scrollDelay: 1200,
+ scrollStep: 750,
+ maxRounds: 1000,
+ endPause: 1800,
+ pdpDelay: 600,
+ pdpTimeout: 18000,
+ pdpConcurrency: 3,
+ apiPagination: true,
+ apiConcurrency: 6,
+ postLoadPause: 1500,
+ filterClickDelay: 1000,
+ repairDelay: 500,
+ fallbackDelay: 400,
+ skipPerCategoryHtml: false,
+ includeDatasets: false,
+ skipNewInPresence: false,
+ maxPresenceChecks: 25,
+ maxAiItemsPerCategory: 24,
+ stableCompletionChecks: 5,
+ coverageTarget: 0.97, // minimum acceptable coverage: aim for 100%, accept >=97% only if 100% cannot be reached
+ maxRecovery: 2, // extra attempts to reach 100% once loading stalls below it
+ // 401 checker settings
+ imgConcurrency: 2,
+ imgMinDelay: 700,
+ imgMaxDelay: 1400,
+ imgRetries: 2,
+ run401Check: true
+ }, window.__MNS_CFG_OVERRIDE || {});
+
+if (window._MNS_COMBINED_RUNNING) {
+ alert("A PLP validation is already running.");
+ return;
+ }
+ window._MNS_COMBINED_RUNNING = true;
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+ const jitter = () => sleep(CFG.imgMinDelay + Math.random() * (CFG.imgMaxDelay - CFG.imgMinDelay));
+ const log = (...a) => console.log("[M&S Combined]", ...a);
+ const cleanText = v => String(v || "").replace(/\s+/g, " ").trim();
+ let stopRequested = false;
+ let blocked = false;
+
+// ======================================================================
+ // TEXT HELPERS (Script 1)
+ // ======================================================================
+ function normalise(v) {
+ return String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+ .toLowerCase().replace(/[™®©]/g, "").replace(/[’‘]/g, "'")
+ .replace(/&/g, " and ").replace(/[–—\-_/]+/g, " ")
+ .replace(/[^a-z0-9'\s]/g, " ").replace(/\s+/g, " ").trim();
+ }
+
+const esc = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function termRegex(term) {
+ const w = normalise(term).split(" ").filter(Boolean);
+ if (!w.length) return null;
+ const parts = w.map((x, i) => {
+ if (i !== w.length - 1) return esc(x);
+ if (/[^aeiou]y$/.test(x)) return esc(x.slice(0, -1)) + "(?:y|ies)";
+ if (/(s|x|z|ch|sh)$/.test(x)) return esc(x) + "(?:es)?";
+ return esc(x) + "s?";
+ });
+ return new RegExp("(^|[^a-z0-9])" + parts.join("[\\s-]+") + "(?=$|[^a-z0-9])", "i");
+ }
+
+function matchedTerms(text, terms) {
+ const n = normalise(text);
+ return (terms || []).filter(t => {
+ const r = termRegex(t);
+ return r && r.test(n);
+ });
+ }
+
+// ======================================================================
+ // ONTOLOGY / RULES
+ // ======================================================================
+ const TYPES = {
+ coat: ["coat","overcoat","trench coat","mac coat","duffle coat","pea coat","car coat","wrap coat","wool coat","longline coat","padded coat","raincoat","rain coat"],
+ jacket: ["jacket","bomber jacket","denim jacket","padded jacket","quilted jacket","fleece jacket","rain jacket","utility jacket","field jacket","shirt jacket","leather jacket","suede jacket","biker jacket","aviator jacket","track jacket","softshell jacket","hooded jacket"],
+ blazer: ["blazer"],
+ parka: ["parka"],
+ puffer: ["puffer","puffer jacket","puffer coat"],
+ gilet: ["gilet","bodywarmer"],
+ waistcoat: ["waistcoat","fashion vest"],
+ shacket: ["shacket"],
+ overshirt: ["overshirt"],
+ raincoat: ["raincoat"],
+ windbreaker: ["windbreaker"],
+ snowsuit: ["snowsuit"],
+ jumper: ["jumper","sweater","pullover","roll neck jumper","crew neck jumper","funnel neck jumper"],
+ cardigan: ["cardigan"],
+ hoodie: ["hoodie","hooded sweatshirt","zip up hoodie"],
+ sweatshirt: ["sweatshirt","sweat shirt","half zip sweatshirt","crew neck sweatshirt"],
+ knitTop: ["knitted top","knit top","knitted polo top","knit polo top","knitted rugby top","knit rugby top"],
+ knitVest: ["knitted vest","knit vest"],
+ knitWaistcoat: ["knitted waistcoat","knit waistcoat"],
+ knitJacket: ["knitted jacket","knit jacket"],
+ fleece: ["fleece","fleece top","fleece pullover"],
+ dress: ["dress","midi dress","maxi dress","mini dress","shirt dress","jumper dress","bodycon dress","tea dress"],
+ jumpsuit: ["jumpsuit"],
+ playsuit: ["playsuit","romper"],
+ skirt: ["skirt","midi skirt","maxi skirt","mini skirt","skort"],
+ blouse: ["blouse"],
+ shirt: ["shirt","button down shirt"],
+ casualShirt: ["casual shirt","linen shirt","checked shirt","flannel shirt","denim shirt","corduroy shirt","cuban collar shirt"],
+ formalShirt: ["formal shirt","dress shirt","business shirt","easy iron shirt","non iron shirt","tuxedo shirt","tailored shirt"],
+ polo: ["polo","polo shirt"],
+ tshirt: ["t shirt","tee","graphic tee"],
+ top: ["top","crop top","vest top","camisole top","jersey top","long sleeve top"],
+ trousers: ["trouser","pants","wide leg trouser","straight leg trouser","cigarette trouser"],
+ formalTrousers: ["formal trouser","suit trouser","dress trouser","tailored trouser","smart trouser","tuxedo trouser"],
+ chino: ["chino"],
+ cargo: ["cargo trouser","cargo pant"],
+ jogger: ["jogger","track pant","sweatpant"],
+ leggings: ["legging"],
+ shorts: ["shorts","chino shorts","cargo shorts","cycling shorts"],
+ jeans: ["jeans","jean","skinny jeans","straight leg jeans","wide leg jeans","bootcut jeans","flare jeans","mom jeans","boyfriend jeans","jegging"],
+ suit: ["suit","two piece suit","three piece suit","tuxedo"],
+ suitJacket: ["suit jacket","tuxedo jacket"],
+ bra: ["bra","bralette"],
+ balconyBra: ["balcony bra"],
+ fullerBustBra: ["fuller bust bra","d plus bra"],
+ firstBra: ["first bra"],
+ fullCupBra: ["full cup bra"],
+ maternityBra: ["maternity bra","nursing bra"],
+ nonWiredBra: ["non wired bra","wireless bra"],
+ paddedBra: ["padded bra","moulded bra"],
+ sportsBra: ["sports bra"],
+ straplessBra: ["strapless bra"],
+ knickers: ["knickers","briefs","panties"],
+ brazilian: ["brazilian knickers","brazilian briefs"],
+ fullBrief: ["full brief"],
+ highLeg: ["high leg knickers","high leg briefs"],
+ thong: ["thong"],
+ periodUnderwear: ["period underwear","period knickers"],
+ shapewear: ["shapewear","shaping knickers","shaping shorts","shaping body","control briefs"],
+ underwear: ["underwear","boxers","boxer briefs","trunks","briefs","vest"],
+ socks: ["socks","trainer socks","ankle socks"],
+ tights: ["tights","opaque tights","sheer tights"],
+ hosiery: ["hosiery","stockings","hold ups"],
+ pyjama: ["pyjama","pajama","pyjama set","pajama set"],
+ onesie: ["onesie","sleepsuit","babygrow"],
+ nightdress: ["nightdress","nightgown"],
+ nightshirt: ["nightshirt"],
+ dressingGown: ["dressing gown","robe"],
+ thermal: ["thermal top","thermal vest","thermal leggings","thermal set","base layer"],
+ camisole: ["camisole","cami"],
+ swimsuit: ["swimsuit","swimming costume"],
+ bikini: ["bikini"],
+ tankini: ["tankini"],
+ swimShorts: ["swim shorts","swimming trunks","board shorts"],
+ beachwear: ["beach dress","beach shirt","kaftan","sarong","cover up"],
+ sportsTop: ["sports top","gym top","training top","running top"],
+ sportsBottom: ["sports leggings","gym leggings","training shorts","running shorts"],
+ tracksuit: ["tracksuit"],
+ sportsJacket: ["running jacket","training jacket","sports jacket"],
+ shoe: ["shoe","court shoe","lace up shoe","court shoes","flat shoes"],
+ boot: ["boot","ankle boot","chelsea boot","knee high boot","knee high boots","ankle boots","wellies","wellington boot","hiking boot","walking boot","heeled boots","flat boots"],
+ trainer: ["trainer","sneaker","running shoe","running trainers","sports trainers","walking trainers"],
+ loafer: ["loafer","loafers"],
+ sandal: ["sandal","flip flop","flip flops","slides","slider","gladiator sandal","heeled sandal","flat sandal","wedge sandal"],
+ slipper: ["slipper","slippers"],
+ heel: ["heel","heeled shoe"],
+ pump: ["pump"],
+ mule: ["mule"],
+ flat: ["ballet flat","flat shoe"],
+ brogue: ["brogue","oxford shoe","derby shoe"],
+ belt: ["belt"],
+ wallet: ["wallet","card holder","purse"],
+ bag: ["bag","handbag","backpack","tote","cross body bag","clutch"],
+ scarf: ["scarf","wrap","stole"],
+ hat: ["hat","beanie","cap","bucket hat"],
+ glove: ["glove","mittens"],
+ tie: ["tie","bow tie"],
+ sunglasses: ["sunglasses"],
+ jewellery: ["necklace","bracelet","earrings","ring","jewellery"],
+ hairAccessory: ["hairband","headband","hair clip","scrunchie"],
+ umbrella: ["umbrella"],
+ schoolShirt: ["school shirt","school blouse"],
+ schoolTrousers: ["school trouser"],
+ schoolSkirt: ["school skirt","school pinafore"],
+ schoolJumper: ["school jumper","school cardigan"],
+ schoolBlazer: ["school blazer"],
+ schoolDress: ["school dress"],
+ uniform: ["school uniform","school polo","school shorts","school socks"],
+ babySet: ["baby set","outfit set","two piece set","three piece set","matching set"],
+ multipack: ["multipack","pack of","set of"]
+ };
+
+const GROUPS = {
+ outerwear: ["coat","jacket","blazer","parka","puffer","gilet","waistcoat","shacket","overshirt","raincoat","windbreaker","snowsuit"],
+ knitwear: ["jumper","cardigan","hoodie","sweatshirt","knitTop","knitVest","knitWaistcoat","knitJacket","fleece"],
+ dresses: ["dress","jumpsuit","playsuit"],
+ shirts: ["shirt","casualShirt","formalShirt","blouse","overshirt"],
+ tops: ["top","tshirt","polo","shirt","blouse","knitTop"],
+ bottoms: ["trousers","formalTrousers","chino","cargo","jogger","leggings","shorts","jeans","skirt"],
+ footwear: ["shoe","boot","trainer","loafer","sandal","slipper","heel","pump","mule","flat","brogue"],
+ lingerie: ["bra","balconyBra","fullerBustBra","firstBra","fullCupBra","maternityBra","nonWiredBra","paddedBra","sportsBra","straplessBra","knickers","brazilian","fullBrief","highLeg","thong","periodUnderwear","shapewear","camisole"],
+ nightwear: ["pyjama","onesie","nightdress","nightshirt","dressingGown","slipper"],
+ swimwear: ["swimsuit","bikini","tankini","swimShorts","beachwear"],
+ sportswear: ["sportsTop","sportsBottom","tracksuit","sportsJacket","jogger","leggings","hoodie","sweatshirt","trainer"],
+ accessories: ["belt","wallet","bag","scarf","hat","glove","tie","sunglasses","jewellery","hairAccessory","umbrella"]
+ };
+
+const expand = arr => [...new Set(arr.flatMap(x => GROUPS[x] || [x]))];
+
+const RULES = {
+ women: {
+ "new in": {allow:Object.keys(TYPES),acceptAny:true},
+ "coats and jackets": {allow:expand(["outerwear"]),deny:expand(["dresses","bottoms"])},
+ "dresses and jumpsuits": {allow:expand(["dresses"]),deny:expand(["outerwear","bottoms"])},
+ "jeans": {allow:["jeans"],deny:["jacket","skirt","shorts"]},
+ "jumpers and cardigans": {allow:expand(["knitwear"]),deny:["dress","jumpsuit","skirt","trousers","shorts"]},
+ "shirts and blouses": {allow:["shirt","casualShirt","formalShirt","blouse","overshirt"],deny:["shirtDress","dress","nightshirt"]},
+ "skirts": {allow:["skirt"],deny:["dress","shorts","trousers"]},
+ "sportswear and activewear": {allow:expand(["sportswear"])},
+ "suits and workwear": {allow:["suit","suitJacket","blazer","formalTrousers","formalShirt","dress","skirt","trousers"]},
+ "swimwear and beachwear": {allow:expand(["swimwear"])},
+ "tops": {allow:expand(["tops"]),deny:["dress","jumpsuit"]},
+ "trousers and shorts": {allow:["trousers","chino","cargo","jogger","leggings","shorts"],deny:["jeans","skirt","dress"]},
+ "all shoes and boots": {allow:expand(["footwear"])},
+ "boots":{allow:["boot"]},
+ "sandals":{allow:["sandal"]},
+ "slippers":{allow:["slipper"]},
+ "shoes":{allow:["shoe","loafer","heel","pump","mule","flat","brogue","trainer"]},
+ "all accessories":{allow:expand(["accessories"])},
+ "hats gloves and scarves":{allow:["hat","glove","scarf"]},
+ "all nightwear":{allow:expand(["nightwear"])},
+ "all bras":{allow:["bra","balconyBra","fullerBustBra","firstBra","fullCupBra","maternityBra","nonWiredBra","paddedBra","sportsBra","straplessBra"]},
+ "all knickers":{allow:["knickers","brazilian","fullBrief","highLeg","thong","periodUnderwear"]},
+ "socks":{allow:["socks"]}
+ },
+ men: {
+ "new in": {allow:Object.keys(TYPES),acceptAny:true},
+ "casual shirts":{allow:["casualShirt","shirt","overshirt"],deny:["formalShirt","nightshirt"]},
+ "coats and jackets":{allow:expand(["outerwear"]),deny:expand(["bottoms"])},
+ "hoodies and sweatshirts":{allow:["hoodie","sweatshirt","fleece"]},
+ "jeans":{allow:["jeans"]},
+ "jumpers and cardigans":{allow:["jumper","cardigan","knitTop","knitVest","knitWaistcoat","fleece"]},
+ "sportswear and activewear":{allow:expand(["sportswear"])},
+ "swimwear":{allow:["swimShorts","swimsuit","beachwear"]},
+ "tops t shirts and polos":{allow:["top","tshirt","polo"]},
+ "trousers":{allow:["trousers","chino","cargo","jogger"]},
+ "blazers":{allow:["blazer"]},
+ "formal shirts":{allow:["formalShirt"]},
+ "formal trousers":{allow:["formalTrousers"]},
+ "suits":{allow:["suit","suitJacket","formalTrousers"]},
+ "all shoes and boots":{allow:expand(["footwear"])},
+ "casual shoes":{allow:["shoe","trainer","loafer","sandal","slipper","brogue"]},
+ "smart shoes":{allow:["shoe","loafer","brogue"]},
+ "trainers":{allow:["trainer"]},
+ "all nightwear":{allow:expand(["nightwear"])},
+ "all underwear":{allow:["underwear"]},
+ "socks":{allow:["socks"]},
+ "slippers":{allow:["slipper"]},
+ "thermals":{allow:["thermal"]},
+ "all accessories":{allow:expand(["accessories"])},
+ "formal accessories":{allow:["tie","belt","wallet","scarf"]}
+ },
+ lingerie: {
+ "new in": {allow:Object.keys(TYPES),acceptAny:true},
+ "all bras":{allow:["bra","balconyBra","fullerBustBra","firstBra","fullCupBra","maternityBra","nonWiredBra","paddedBra","sportsBra","straplessBra"]},
+ "balcony bras":{allow:["balconyBra"]},
+ "fuller bust bras":{allow:["fullerBustBra"]},
+ "first bras":{allow:["firstBra"]},
+ "full cup bras":{allow:["fullCupBra"]},
+ "maternity and nursing":{allow:["maternityBra"]},
+ "non wired bras":{allow:["nonWiredBra"]},
+ "padded bras":{allow:["paddedBra"]},
+ "sports bras":{allow:["sportsBra"]},
+ "strapless bras":{allow:["straplessBra"]},
+ "all knickers":{allow:["knickers","brazilian","fullBrief","highLeg","thong","periodUnderwear"]},
+ "brazilian":{allow:["brazilian"]},
+ "cotton knickers":{allow:["knickers"]},
+ "full briefs":{allow:["fullBrief"]},
+ "high legs":{allow:["highLeg"]},
+ "multipack knickers":{allow:["knickers","multipack"]},
+ "period underwear":{allow:["periodUnderwear"]},
+ "thongs":{allow:["thong"]},
+ "hosiery":{allow:["hosiery","tights"]},
+ "socks":{allow:["socks"]},
+ "tights":{allow:["tights"]},
+ "all nightwear":{allow:expand(["nightwear"])},
+ "christmas nightwear":{allow:expand(["nightwear"])},
+ "dressing gowns":{allow:["dressingGown"]},
+ "nightdresses":{allow:["nightdress"]},
+ "pyjamas":{allow:["pyjama"]},
+ "slippers":{allow:["slipper"]},
+ "all shapewear":{allow:["shapewear"]},
+ "shaping knickers":{allow:["shapewear","knickers"]},
+ "thermals":{allow:["thermal"]},
+ "vests and camisoles":{allow:["camisole","top"]}
+ },
+ kidsBaby: {
+ "new in": {allow:Object.keys(TYPES),acceptAny:true},
+ "all school uniform":{allow:["uniform","schoolShirt","schoolTrousers","schoolSkirt","schoolJumper","schoolBlazer","schoolDress","shoe","trainer"]},
+ "girls uniform":{allow:["uniform","schoolShirt","schoolSkirt","schoolJumper","schoolBlazer","schoolDress","shoe","trainer"]},
+ "boys uniform":{allow:["uniform","schoolShirt","schoolTrousers","schoolJumper","schoolBlazer","shoe","trainer"]},
+ "all baby clothing":{allow:expand(["outerwear","knitwear","dresses","tops","bottoms","nightwear"]).concat(["babySet"])},
+ "baby girls clothing":{allow:expand(["outerwear","knitwear","dresses","tops","bottoms","nightwear"]).concat(["babySet"])},
+ "baby boys clothing":{allow:expand(["outerwear","knitwear","tops","bottoms","nightwear"]).concat(["babySet"])},
+ "newborn":{allow:expand(["outerwear","knitwear","tops","bottoms","nightwear"]).concat(["babySet"])},
+ "baby girls outfits":{allow:["babySet","dress","playsuit","top","trousers","leggings"]},
+ "baby boys outfits":{allow:["babySet","playsuit","top","trousers","jogger"]},
+ "all boys clothing":{allow:expand(["outerwear","knitwear","shirts","tops","bottoms","nightwear","sportswear","swimwear"])},
+ "all girls clothing":{allow:expand(["outerwear","knitwear","dresses","shirts","tops","bottoms","nightwear","sportswear","swimwear"])},
+ "coats and jackets":{allow:expand(["outerwear"])},
+ "jumpers and sweatshirts":{allow:expand(["knitwear"])},
+ "multipacks":{allow:["multipack"]},
+ "pyjamas and onesies":{allow:["pyjama","onesie","nightdress","dressingGown"]},
+ "sets and outfits":{allow:["babySet","multipack"]},
+ "shirts":{allow:["shirt","casualShirt","schoolShirt"]},
+ "shoes and boots":{allow:expand(["footwear"])},
+ "socks and underwear":{allow:["socks","underwear","knickers","tights"]},
+ "swim and holiday":{allow:expand(["swimwear"])},
+ "swim and beachwear":{allow:expand(["swimwear"])},
+ "tops t shirts and polo":{allow:["top","tshirt","polo"]},
+ "tops and t shirts":{allow:["top","tshirt"]},
+ "trousers jeans and joggers":{allow:["trousers","jeans","jogger","cargo","leggings","shorts"]},
+ "dresses and jumpsuits":{allow:["dress","jumpsuit","playsuit"]},
+ "skirts":{allow:["skirt"]}
+ }
+ };
+
+// ---- Additional rules for previously missing sub-categories ----
+ // Mixed-product pages (collections, brands, gifts, best sellers, "All ..." pages)
+ // use acceptAny: every product type is treated as RELEVANT.
+ const ANY = { allow: Object.keys(TYPES), acceptAny: true };
+
+Object.assign(RULES.women, {
+ "best sellers": ANY,
+ "all womenswear": ANY,
+ "occasion and partywear": ANY,
+ "holiday shop": ANY,
+ "cashmere": ANY,
+ "denim": ANY,
+ "gifts for her": ANY,
+ "autograph": ANY,
+ "goodmove": ANY,
+ "per una": ANY
+ });
+
+Object.assign(RULES.men, {
+ "best sellers": ANY,
+ "all menswear": ANY,
+ "party and occasionwear": ANY,
+ "holiday shop": ANY,
+ "cashmere": ANY,
+ "gifts for him": ANY,
+ "autograph": ANY,
+ "goodmove": ANY
+ });
+
+Object.assign(RULES.lingerie, {
+ "all new lingerie": ANY,
+ "all lingerie": ANY,
+ "autograph": ANY,
+ "b by boutique": ANY
+ });
+
+Object.assign(RULES.kidsBaby, {
+ "christmas nightwear": { allow: expand(["nightwear"]).concat(["onesie","babySet","multipack"]) },
+ "socks tights and underwear": { allow: ["socks","underwear","knickers","tights"] },
+ "partywear": ANY,
+ "holiday shop": ANY,
+ "character shop": ANY,
+ "disney": ANY,
+ "denim": ANY,
+ "gifts for kids": ANY,
+ "gifts for babies": ANY
+ });
+
+const DEPT_ALIASES = {
+ women:["women","womens"],
+ men:["men","mens"],
+ lingerie:["lingerie"],
+ kidsBaby:["kids and baby","kids baby","kids-baby","kidsbaby"],
+ home:["home"],
+ christmas:["christmas"],
+ offers:["offers","offer"],
+ clearance:["clearance","sale"]
+ };
+
+const PLP_ALIASES = {
+ "best sellers":["bestsellers"],
+ "jumpers and cardigans":["cardigans and jumpers"],
+ "coats and jackets":["jackets and coats"],
+ "tops t shirts and polos":["tops t shirts polos"],
+ "tops t shirts and polo":["tops t shirts polo"],
+ "trousers jeans and joggers":["trousers jeans joggers"],
+ "fuller bust bras":["fuller bust d","fuller bust d bras"]
+ };
+
+function urlCategorySegments() {
+ const parts = location.pathname.replace(/^\/[a-z]{2}-[a-z]{2}\//i, "/").split("/").filter(Boolean);
+ const li = parts.findIndex(p => p.toLowerCase() === "l");
+ if (li >= 0) {
+  return { deptSlug: parts[li + 1] || "", subSlug: parts.slice(li + 2).join(" ") };
+ }
+ return { deptSlug: "", subSlug: "" };
+ }
+
+function detectContext() {
+ const path = normalise(location.pathname.replace(/\//g," "));
+ const { deptSlug, subSlug } = urlCategorySegments();
+ const active = [...document.querySelectorAll("nav a, header a")].filter(a => {
+ const s = getComputedStyle(a);
+ return s && (s.fontWeight === "700" || s.backgroundColor === "rgb(0, 0, 0)");
+ }).map(a=>normalise(a.textContent)).join(" ");
+
+ let department = Object.keys(DEPT_ALIASES).find(d =>
+ DEPT_ALIASES[d].some(a => path.includes(a) || active.includes(a))
+ );
+ if (!department && deptSlug) {
+  department = normalise(deptSlug);
+ }
+
+ const h1 = [...document.querySelectorAll("h1")]
+ .map(x=>normalise(x.textContent)).find(Boolean) || "";
+
+ let plp = h1.replace(/^(women(?:'s| s)?|men(?:'s| s)?|kids and baby|kids baby|lingerie|home|christmas|offers|clearance)\s+/,"");
+ if (!plp && subSlug) plp = normalise(subSlug);
+ if (!plp) plp = normalise(prompt("Enter the current PLP subcategory name:") || "");
+
+ // strip apostrophes so "girls' uniform" -> "girls uniform", "baby boys' outfits" -> "baby boys outfits"
+ plp = plp.replace(/'/g, "").replace(/\s+/g, " ").trim();
+
+ for (const [canonical, aliases] of Object.entries(PLP_ALIASES)) {
+ if (plp === canonical || aliases.includes(plp)) { plp = canonical; break; }
+ }
+
+ if (!department) {
+ department = prompt("Department not detected. Enter women, men, lingerie, kidsBaby, or department name:", "women");
+ }
+ return {department, plp};
+ }
+
+function detectTypes(text) {
+ const found = [];
+ for (const [type, terms] of Object.entries(TYPES)) {
+ if (matchedTerms(text, terms).length) found.push(type);
+ }
+ return found;
+ }
+
+function detectTypesAndGroups(text) {
+ const n = normalise(text);
+ const found = new Set(detectTypes(n));
+ for (const [group, members] of Object.entries(GROUPS)) {
+  const r = termRegex(group);
+  if (r && r.test(n)) members.forEach(m => found.add(m));
+ }
+ return [...found];
+ }
+
+function inferTypesFromFilterBlock() {
+ const blocks = [...document.querySelectorAll(".plp-filter-dropdown")];
+ const ptBlock = blocks.find(b => {
+  const name = normalise(b.querySelector(".filter-elipsis")?.textContent || b.querySelector("button")?.getAttribute("title") || b.dataset.refinementAttribute || "");
+  return name === "product type" || name === "product style";
+ });
+ if (!ptBlock) return [];
+ const vals = [...ptBlock.querySelectorAll("li.filters-checkbox")].map(li => {
+  const input = li.querySelector("input[type=checkbox]");
+  return (input?.dataset.value ?? li.querySelector(".facet-value")?.textContent ?? li.getAttribute("title") ?? "").trim();
+ }).filter(Boolean);
+ if (!vals.length) return [];
+ const inferred = new Set();
+ vals.forEach(v => detectTypesAndGroups(v).forEach(t => inferred.add(t)));
+ return [...inferred];
+ }
+
+function buildAutoRule(dept, plp) {
+ const { subSlug } = urlCategorySegments();
+ const textSource = [plp, normalise(subSlug)].filter(Boolean).join(" ");
+ const fromNameOrUrl = detectTypesAndGroups(textSource);
+ if (fromNameOrUrl.length) {
+  return { allow: fromNameOrUrl, autoGenerated: true, autoSource: "subcategory name/URL" };
+ }
+ const fromFilter = inferTypesFromFilterBlock();
+ if (fromFilter.length && fromFilter.length <= 12) {
+  return { allow: fromFilter, autoGenerated: true, autoSource: "Product Type filter" };
+ }
+ return { allow: Object.keys(TYPES), acceptAny: true, autoGenerated: true, autoSource: "mixed collection / no specific product type" };
+ }
+
+function getRule(dept, plp) {
+ const approved = (window.__MNS_APPROVED_RULES && window.__MNS_APPROVED_RULES[dept]) || {};
+ if (approved[plp]) return approved[plp];
+ const d = RULES[dept] || {};
+ if (d[plp]) return d[plp];
+ const k = Object.keys(d).find(x => plp === x || plp.includes(x) || x.includes(plp));
+ if (k) return d[k];
+ return buildAutoRule(dept, plp);
+ }
+
+const context = detectContext();
+ const rule = getRule(context.department, context.plp);
+
+log("Detected validation context:", context);
+ log("PLP rule:", rule.autoGenerated ? "Auto-generated (" + rule.autoSource + ")" : "Configured", rule);
+
+function classify(text, source) {
+ if (!rule) {
+ return { status:"MISMATCH", reason:"No configured rule for " + context.department + " > " + context.plp };
+ }
+ if (rule.acceptAny) {
+ return { status:"RELEVANT", reason: rule.autoGenerated ? "Auto-rule (mixed-product/collection); no single product-type restriction applies" : "Mixed-product collection; no single product-type restriction applies" };
+ }
+ const types = detectTypes(text);
+ const denied = types.filter(t => (rule.deny || []).includes(t));
+ if (denied.length) {
+ return { status:"MISMATCH", reason:source + " detected excluded product type: " + denied.join(", ") };
+ }
+ const allowed = types.filter(t => (rule.allow || []).includes(t));
+ if (allowed.length) {
+ return { status:"RELEVANT", reason:source + " detected allowed product type: " + allowed.join(", ") };
+ }
+ return {
+ status:"MISMATCH",
+ reason:"No allowed product type found in " + source.toLowerCase() + "; PDP description cross-check required",
+ unresolved:true
+ };
+ }
+
+// ======================================================================
+ // URL / IMAGE HELPERS (Script 2)
+ // ======================================================================
+ function absoluteUrl(value, base = location.href) {
+ if (!value) return "";
+ try { return new URL(value, base).href.split("#")[0]; } catch { return ""; }
+ }
+
+function isMandsAsset(url) {
+ try {
+ const u = new URL(url);
+ if (!/^https?:$/i.test(u.protocol)) return false;
+ const h = u.hostname.toLowerCase();
+ if (h.includes("marksandspencer") || h.includes("digitalcontent")) return true;
+ return /\.(?:jpg|jpeg|png|webp|gif|avif)(?:$|[?])/i.test(u.pathname + u.search);
+ } catch { return false; }
+ }
+
+function getImageSources(img) {
+ const out = [];
+ const add = v => {
+ if (!v) return;
+ const u = absoluteUrl(v);
+ if (u && isMandsAsset(u)) out.push(u);
+ };
+ add(img.currentSrc);
+ add(img.src);
+ add(img.getAttribute("src"));
+ add(img.getAttribute("data-src"));
+ add(img.getAttribute("data-original"));
+ add(img.getAttribute("data-lazy-src"));
+ for (const attr of ["srcset", "data-srcset"]) {
+ const s = img.getAttribute(attr);
+ if (!s) continue;
+ s.split(",").forEach(e => add(e.trim().split(/\s+/)[0]));
+ }
+ return [...new Set(out)];
+ }
+
+// FIRST reliable main listing image (anchor images first, then card images)
+ function extractMainListingImage(anchor, card) {
+ const imgs = [...anchor.querySelectorAll("img")];
+ if (card) {
+ for (const i of card.querySelectorAll("img")) if (!imgs.includes(i)) imgs.push(i);
+ }
+ for (const img of imgs) {
+ const cur = absoluteUrl(img.currentSrc || img.src);
+ if (cur && isMandsAsset(cur)) return cur;
+ const s = getImageSources(img);
+ if (s.length) return s[0];
+ }
+ return "";
+ }
+
+function deriveCategoryInfo(url) {
+ const titleCase = v => String(v || "").replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim().replace(/\b\w/g, c => c.toUpperCase());
+ try {
+ const parts = new URL(url).pathname.split("/").filter(Boolean);
+ const li = parts.findIndex(p => p.toLowerCase() === "l");
+ let main = "UNKNOWN", sub = "UNKNOWN";
+ if (li >= 0) {
+ if (parts[li + 1]) main = titleCase(parts[li + 1]).toUpperCase();
+ const rest = parts.slice(li + 2);
+ if (rest.length) sub = titleCase(rest[rest.length - 1]);
+ }
+ if (main === "KIDS AND BABY") main = "KIDS & BABY";
+ return { main, sub };
+ } catch { return { main: "UNKNOWN", sub: "UNKNOWN" }; }
+ }
+
+const catInfo = deriveCategoryInfo(location.href);
+ const MAIN_CATEGORY_401 = catInfo.main;
+ let SUBCATEGORY_401 = catInfo.sub;
+ {
+ const h = cleanText(document.querySelector("h1")?.textContent);
+ if (h && h.length <= 150) SUBCATEGORY_401 = h;
+ }
+
+// ======================================================================
+ // LISTING CARDS / EXTRACTION
+ // ======================================================================
+ function cards(root=document) {
+ const out=[];
+ const seen=new Set();
+ root.querySelectorAll(CFG.grid).forEach((g,gi)=>{
+ let cs=[];
+ try { cs=[...g.querySelectorAll(CFG.card)]; }
+ catch(e) { cs=[...g.children].filter(x=>x.classList.contains("gridnumber")); }
+ cs.forEach((c,ci)=>{
+ if(!seen.has(c)){ seen.add(c); out.push({c,key:gi+":"+ci}); }
+ });
+ });
+ if (!out.length) {
+  root.querySelectorAll('[class*="product-card_rootBox"], [class*="grid-v2_container"] > div').forEach((c, ci) => {
+   if (!seen.has(c) && c.querySelector('a[href*="/p/" i]')) {
+    seen.add(c);
+    out.push({ c, key: "uk:" + ci });
+   }
+  });
+ }
+ if (root!==document && !out.length) {
+  root.querySelectorAll(".gridnumber").forEach((c,ci)=>{
+   if(!seen.has(c)){ seen.add(c); out.push({c,key:"frag:"+ci}); }
+  });
+ }
+ return out;
+ }
+
+function productName(a,c) {
+ const sels=['[data-testid="product-name"]','[data-testid="product-title"]','[class*="product-name" i]','[class*="product-title" i]'];
+ for(const s of sels) {
+ for(const e of c.querySelectorAll(s)) {
+ const v=(e.textContent||"").replace(/\s+/g," ").trim();
+ if(v.length>3&&v.length<200)return v;
+ }
+ }
+ const av=a.getAttribute("aria-label")||a.getAttribute("title");
+ if(av&&av.length<200)return av.trim();
+ for(const i of c.querySelectorAll("img")) {
+ const v=i.alt||"";
+ if(v.length>3&&v.length<160&&!/image|front view|back view/i.test(v))return v.trim();
+ }
+ const skip=/^(m&s|autograph|per una|goodmove|collection|new|sale|quick buy|add to bag|select size|view details)$/i;
+ const lines=(c.innerText||"").split("\n").map(x=>x.trim())
+ .filter(x=>x.length>5&&x.length<160&&!skip.test(x)&&!/[€£$]\s*\d|^\d+[.,]?\d*\s*[€£$]/.test(x));
+ return lines.at(-1)||"";
+ }
+
+const rows=[];
+ const byId=new Map();
+ const imgById=new Map(); // productID -> FIRST reliable listing image (locked)
+ const seenOcc=new Set();
+ const pdpCache=new Map();
+ const zero=[];
+ const processedCards=new WeakSet(); // card elements from which a product link was captured
+ const zeroSeen=new WeakSet();
+
+let scannedCards=0;
+ let rounds=0;
+ let scanError="";
+
+// ======================================================================
+ // CONTENT CARD CHECK (FR / GR vs UK) -- Script 3
+ // ======================================================================
+ const CC = {
+ sel: "a.plp-content-card__link"
+ };
+
+// UK "New In / Just Arrived" pages (hash fragments removed on purpose)
+ const UK_URL_OVERRIDES = {
+ women: "https://www.marksandspencer.com/l/women/just-arrived",
+ men: "https://www.marksandspencer.com/l/men/just-arrived",
+ lingerie: "https://www.marksandspencer.com/l/lingerie/just-arrived",
+ kidsBaby: "https://www.marksandspencer.com/l/kids/just-arrived"
+ };
+
+const localeMatch = location.pathname.match(/^\/([a-z]{2})-([a-z]{2})\//i);
+ const MARKET = localeMatch ? localeMatch[2].toUpperCase() : "UK";
+ const IS_CC_MARKET = MARKET !== "UK";
+
+const frCards = []; // content cards found on the FR/GR page
+ const ccRows = []; // output rows
+ const CC_COLS = ["market","department","subcategory","cardHeading","ctaText","cardLink","imageTitle","imageLink","ukUrlChecked","status","reason"];
+
+function ukUrlFor() {
+ if (UK_URL_OVERRIDES[context.department]) return UK_URL_OVERRIDES[context.department];
+ const p = location.pathname
+ .replace(/^\/[a-z]{2}-[a-z]{2}\//i, "/")
+ .replace(/\/new-in\/?$/i, "/just-arrived");
+ return location.origin + p;
+ }
+
+const ccLinkKey = href => {
+ try {
+ return new URL(href).pathname.replace(/^\/[a-z]{2}-[a-z]{2}\//i, "/").replace(/\/+$/, "").toLowerCase();
+ } catch { return ""; }
+ };
+
+function readContentCard(el, base) {
+ const heading = cleanText(el.querySelector(".plp-content-card__brief p")?.textContent);
+ const cta = cleanText(el.querySelector(".plp-content-card__cta")?.textContent);
+ const href = absoluteUrl(el.getAttribute("href"), base);
+ const img = el.querySelector("img");
+ let imageLink = "";
+ const imgCandidates = [
+ img?.getAttribute("data-src"),
+ img?.getAttribute("src"),
+ ...[...el.querySelectorAll("source")].map(s => (s.getAttribute("data-srcset") || s.getAttribute("srcset") || "").split(",")[0].trim().split(/\s+/)[0])
+ ];
+ for (const c of imgCandidates) {
+ if (c && !/^data:/i.test(c)) { imageLink = absoluteUrl(c, base); if (imageLink) break; }
+ }
+ return {
+ heading, cta, href, imageLink,
+ linkKey: ccLinkKey(href),
+ imageTitle: cleanText(img?.getAttribute("title") || ""),
+ headingKey: normalise(heading),
+ ctaKey: normalise(cta)
+ };
+ }
+
+function collectContentCards(doc, list, base) {
+ doc.querySelectorAll(CC.sel).forEach(el => {
+ const c = readContentCard(el, base);
+ if (!c.heading && !c.cta) return;
+ if (list.some(x => x.headingKey === c.headingKey && x.linkKey === c.linkKey)) return;
+ list.push(c);
+ });
+ }
+
+function compareCard(fr, ukList) {
+ const sameHeading = ukList.filter(u => u.headingKey && u.headingKey === fr.headingKey);
+ if (sameHeading.length) {
+ const full = sameHeading.find(u => u.ctaKey === fr.ctaKey && u.linkKey === fr.linkKey);
+ if (full) return { status: "PRESENT_IN_UK", reason: "Same heading, CTA and link found in UK" };
+ const diffs = [];
+ const u = sameHeading[0];
+ if (u.ctaKey !== fr.ctaKey) diffs.push("CTA differs (UK: '" + u.cta + "')");
+ if (u.linkKey !== fr.linkKey) diffs.push("link differs (UK: " + u.href + ")");
+ return { status: "PARTIAL_MATCH", reason: "Same heading in UK but " + diffs.join("; ") };
+ }
+ const sameLink = ukList.find(u => u.linkKey && u.linkKey === fr.linkKey && u.ctaKey === fr.ctaKey);
+ if (sameLink) {
+ return { status: "PARTIAL_MATCH", reason: "Same CTA and link in UK but heading differs (UK: '" + sameLink.heading + "')" };
+ }
+ return { status: "NOT_FOUND_IN_UK", reason: "No UK card with this heading, or with the same CTA + link" };
+ }
+
+const panel=document.createElement("div");
+ panel.style.cssText="position:fixed;right:20px;bottom:20px;width:350px;padding:16px;background:#fff;color:#222;border:2px solid #222;border-radius:10px;z-index:2147483647;box-shadow:0 5px 25px #0005;font:13px Arial";
+ panel.innerHTML='<b style="font-size:17px">M&S PLP + 401 + Content Card Validator</b><div id="ctx" style="margin:8px 0"></div><b id="cnt">Products: 0</b><div id="prog" style="margin:8px 0">Starting...</div><div style="height:8px;background:#ddd;border-radius:5px"><div id="bar" style="height:8px;width:0;background:#16834b"></div></div><button id="stop" style="margin-top:12px;padding:8px 15px;background:#b00020;color:#fff;border:0;border-radius:5px">STOP</button>';
+ document.body.appendChild(panel);
+ panel.querySelector("#ctx").textContent=context.department+" > "+context.plp+(IS_CC_MARKET?" ("+MARKET+")":"");
+ panel.querySelector("#stop").onclick=()=>stopRequested=true;
+ let lastProgLog = 0;
+ const setProg = t => {
+  panel.querySelector("#prog").textContent = t;
+  if (typeof window.__MNS_ON_COMPLETE === "function") {
+   const now = Date.now();
+   if (now - lastProgLog >= 4000) {
+    lastProgLog = now;
+    console.log("[M&S Progress]", t);
+   }
+  }
+ };
+
+async function runContentCardPhase() {
+ const ukUrl = ukUrlFor();
+ const baseRow = { market: MARKET, department: context.department, subcategory: context.plp, ukUrlChecked: ukUrl };
+ const mkRow = (c, status, reason) => ({
+ ...baseRow, cardHeading: c.heading, ctaText: c.cta || c.heading || "", cardLink: c.href,
+ imageTitle: c.imageTitle, imageLink: c.imageLink, status, reason
+ });
+ const failAll = (status, reason) => frCards.forEach(c => ccRows.push(mkRow(c, status, reason)));
+
+ setProg("Fetching UK Just Arrived page once...");
+ let res, html;
+ try {
+ res = await fetch(ukUrl, { credentials: "include", cache: "no-store", redirect: "follow" });
+ html = await res.text();
+ } catch (e) {
+ failAll("UK_PAGE_NOT_LOADED", "UK fetch failed: " + e.message);
+ return;
+ }
+ if (!res.ok) {
+ failAll("UK_PAGE_NOT_LOADED", "UK page returned HTTP " + res.status + " (" + res.url + ")");
+ return;
+ }
+
+ const doc = new DOMParser().parseFromString(html, "text/html");
+ const ukCards = [];
+ collectContentCards(doc, ukCards, res.url);
+ const ukProducts = doc.querySelectorAll('a[href*="/p/P"]').length;
+ log("UK fetch:", { finalUrl: res.url, htmlProducts: ukProducts, contentCards: ukCards.length }, ukCards);
+
+ const note = " [UK HTML: " + ukCards.length + " content card(s), " + ukProducts + " product link(s)" +
+ (ukCards.length === 0 ? "; if the UK page shows cards in the browser, they are injected by JavaScript and need a manual check" : "") + "]";
+
+ frCards.forEach(c => {
+ const v = compareCard(c, ukCards);
+ ccRows.push(mkRow(c, v.status, v.reason + note));
+ });
+ }
+
+function extract(root=document) {
+ if (IS_CC_MARKET && root===document) collectContentCards(document, frCards, location.href);
+
+ const cs=cards(root);
+ // safety net: product links inside the grid that are NOT inside a .gridnumber card
+ const knownCards=new Set(cs.map(x=>x.c));
+ const gridScope = root.querySelector(CFG.grid) ? CFG.grid : 'main';
+ root.querySelectorAll(gridScope+' a[href*="/p/" i]').forEach(a=>{
+ if(a.closest(".gridnumber") || a.closest('[class*="product-card_rootBox"]')) return;
+ const c=a.closest("li, article, div")||a.parentElement;
+ if(c&&!knownCards.has(c)) { knownCards.add(c); cs.push({c,key:"orphan:"+cs.length}); }
+ });
+ scannedCards=Math.max(scannedCards,cs.length);
+
+ for(const {c,key} of cs) {
+ const links=[];
+ const ids=new Set();
+
+ // accept ANY product link (/p/P123..., /p/clp123..., /p/p123...), not only "/p/P"
+ for(const a of c.querySelectorAll('a[href*="/p/" i]')) {
+ const href=absoluteUrl(a.getAttribute("href"))||a.href||"";
+ const m=href.match(/\/p\/([a-z]*\d{6,})/i);
+ const normId=m?normalizeProductCode(m[1]):"";
+ if(normId&&!ids.has(normId)) {
+ ids.add(normId);
+ links.push({a,href,id:normId});
+ }
+ }
+
+ if(!links.length) {
+ if(!zeroSeen.has(c)) { zeroSeen.add(c); zero.push({ card:key, text:(c.innerText||"").replace(/\s+/g," ").slice(0,200) }); }
+ continue;
+ }
+ processedCards.add(c);
+
+ for(const x of links) {
+ if(root!==document && byId.has(x.id)) continue; // fallback pages: only add NEW products
+ // lock the FIRST reliable image; only fill if still empty (lazy-load safe)
+ if(!imgById.get(x.id)) {
+ const img=extractMainListingImage(x.a,c);
+ if(img) imgById.set(x.id,img);
+ }
+const url=new URL(x.href,location.origin).href;
+ const ok=key+"|"+x.id+"|"+url;
+ if(seenOcc.has(ok))continue;
+ seenOcc.add(ok);
+
+ const name=productName(x.a,c);
+ let v=name
+ ? classify(name,"Title")
+ : { status:"MISMATCH", reason:"Manual review required: product name could not be extracted" };
+
+ const row={
+ mainCategory:context.department,
+ PLP_URL:location.href,
+ subcategory:context.plp,
+ productName:name,
+ productID:x.id,
+ productURL:url,
+ status:v.status,
+ reason:v.reason,
+ aiVisualStatus:"",
+ aiVisualReason:"",
+ _unresolved:!!v.unresolved
+ };
+
+ if(byId.has(x.id)) row.reason="Duplicate product ID; "+row.reason;
+ else byId.set(x.id,row);
+
+ rows.push(row);
+ }
+ }
+
+ panel.querySelector("#cnt").textContent="Unique products: "+byId.size+" | Occurrences: "+rows.length+(IS_CC_MARKET?" | Content cards: "+frCards.length:"");
+ }
+
+// ======================================================================
+ // NEW IN (FR/GR, NO brand filter) vs UK JUST ARRIVED (6 Brand filters, UK only) -- Script 4
+ // Runs ONLY when the current FR/GR PLP is "New In".
+ // ======================================================================
+ const UK_BRAND_VALUES = ["Autograph","Goodmove","JAEGER","M&S","Per Una","M&S Brands"];
+
+// OPTIONAL: if the generated UK URL does not return the right products, tick the six brands by hand
+ // on the UK site, copy the address-bar URL and paste it here for the department, e.g.
+ // women: "https://www.marksandspencer.com/l/women/just-arrived?filter=Brand%253D...",
+ const UK_FILTERED_URL_OVERRIDE = {
+ // women: "",
+ // men: "",
+ // lingerie: "",
+ // kidsBaby: ""
+ };
+
+// The H1 is "New In Women's Clothing & Accessories", so context.plp is NOT exactly "new in".
+ // Detect New In from the URL (…/new-in/) or from the heading starting with "new in".
+ const IS_NEW_IN_PAGE = /\/new-in\/?$/i.test(location.pathname) || /^new in\b/.test(normalise(context.plp));
+ const IS_NEWIN_COMPARE = IS_CC_MARKET && IS_NEW_IN_PAGE;
+ const cmpRows = [];
+ const CMP_COLS = ["Status","Product Name","Product ID","Numeric Product ID","Product URL","Source Market","FR_GR Product Count","UK Product Count","UK URL Checked","Search Term Used","Search URL Checked","Reason"];
+
+function ukFilteredBaseUrl() {
+ const override = UK_FILTERED_URL_OVERRIDE[context.department];
+ if (override) return override.replace(/([?&])page=\d+&?/i, "$1").replace(/[?&]$/, "");
+ // filter=Brand=<v1>|<v2>|... encoded twice (same format as the UK URL you supplied)
+ const filterParam = encodeURIComponent(encodeURIComponent("Brand=" + UK_BRAND_VALUES.join("|")));
+ return ukUrlFor() + "?filter=" + filterParam;
+ }
+
+// UK product URLs use IDs like "clp60418254" / "p60418254"; FR/GR use "P60418254".
+// Strip leading "CL" from "CLP61269814" -> "P61269814" for website searches/URLs, and compare on numeric part.
+ const normalizeProductCode = id => String(id || "").trim().toUpperCase().replace(/^CL(?=P?\d+)/i, "");
+ const pidKey = id => normalizeProductCode(id).replace(/^[A-Z]+/, "").replace(/^0+/, "");
+ const PID_IN_HREF = /\/p\/([a-z]*\d{6,})/i;
+
+async function fetchUkFiltered() {
+ const base = ukFilteredBaseUrl();
+ const joiner = base.includes("?") ? "&" : "?";
+ const map = new Map(); // key = numeric part of product ID
+ let totalPages = 1, pagesRead = 0, error = "";
+ log("UK filtered URL:", base);
+
+ // Generate unique key for this department's UK fetch progress
+ const progressKey = "mns_uk_progress_" + context.department + "_" + context.plp;
+ let startPage = 1;
+
+ // Try to resume from saved progress
+ try {
+  const saved = localStorage.getItem(progressKey);
+  if (saved) {
+   const savedData = JSON.parse(saved);
+   // Only resume if the base URL is the same (to avoid stale data)
+   if (savedData.base === base && Date.now() - savedData.timestamp < 24 * 60 * 60 * 1000) {
+    startPage = savedData.page + 1;
+    totalPages = savedData.totalPages || 1;
+    // Restore saved products
+    for (const [key, val] of Object.entries(savedData.products || {})) {
+     map.set(key, val);
+    }
+    log("Resuming UK fetch from page", startPage, "with", map.size, "products already collected");
+   } else {
+    localStorage.removeItem(progressKey); // Clear stale progress
+   }
+  }
+ } catch (e) {
+  log("Could not resume UK progress:", e.message);
+  localStorage.removeItem(progressKey);
+ }
+
+ for (let pg = startPage; pg <= totalPages && pg <= 80 && !stopRequested; pg++) {
+ const url = pg === 1 ? base : base + joiner + "page=" + pg;
+ setProg("UK Just Arrived page " + pg + " of " + totalPages + " | UK unique products: " + map.size);
+ let res, html;
+ try {
+ res = await fetch(url, { credentials: "include", cache: "no-store", redirect: "follow" });
+ html = await res.text();
+ } catch (e) { error = "UK page " + pg + " fetch failed: " + e.message; break; }
+ if (!res.ok) { error = "UK page " + pg + " returned HTTP " + res.status; break; }
+
+ const doc = new DOMParser().parseFromString(html, "text/html");
+ if (pg === 1) {
+ const m = (doc.body?.textContent || "").replace(/\s+/g, " ").match(/Page\s+\d+\s+of\s+(\d+)/i);
+ if (m) totalPages = Number(m[1]);
+ }
+ const before = map.size;
+ const scope = doc.querySelector("main") || doc;
+ const pAnchors = [...scope.querySelectorAll('a[href*="/p/" i]')];
+
+ for (const a of pAnchors) {
+ const m = (a.getAttribute("href") || "").match(PID_IN_HREF);
+ if (!m) continue;
+ const id = normalizeProductCode(m[1]);
+ const key = pidKey(id);
+ let name = "";
+ for (const cand of [a.getAttribute("aria-label"), a.getAttribute("title"), a.textContent, a.querySelector("img")?.getAttribute("alt")]) {
+ const t = cleanText(cand).replace(/^product name is\s*/i, "");
+ if (t.length > 5 && t.length < 200) { name = t; break; }
+ }
+ const prev = map.get(key);
+ if (!prev) map.set(key, { id, name, url: absoluteUrl(a.getAttribute("href"), res.url) });
+ else if (!prev.name && name) prev.name = name;
+ }
+
+ // fallback: product links inside embedded JSON / scripts (IDs only)
+ if (map.size === before) {
+ for (const m of html.matchAll(/\/p\/([a-z]*\d{6,})/gi)) {
+ const id = normalizeProductCode(m[1]);
+ const key = pidKey(id);
+ if (!map.has(key)) map.set(key, { id, name: "", url: "" });
+ }
+ }
+ pagesRead = pg;
+ log("UK page", pg, "of", totalPages, "| unique so far:", map.size, "| new:", map.size - before);
+
+ // Save progress after each page
+ try {
+  const productsObj = {};
+  map.forEach((val, key) => { productsObj[key] = val; });
+  localStorage.setItem(progressKey, JSON.stringify({
+   base,
+   page: pg,
+   totalPages,
+   products: productsObj,
+   timestamp: Date.now()
+  }));
+ } catch (e) {
+  log("Could not save UK progress:", e.message);
+ }
+
+ if (map.size === before) {
+ if (pg === 1) {
+ const sample = pAnchors.slice(0, 3).map(a => a.getAttribute("href")).join(" , ");
+ error = "No product IDs found in UK HTML. HTTP " + res.status + "; final URL " + res.url + "; HTML " + html.length +
+ " chars; '/p/' links: " + pAnchors.length + (sample ? " (e.g. " + sample + ")" : "") +
+ "; __NEXT_DATA__ present: " + html.includes("__NEXT_DATA__");
+ console.warn("[M&S Combined] UK diagnostics:", error);
+ }
+ break;
+ }
+ if(CFG.fallbackDelay) await sleep(CFG.fallbackDelay);
+ }
+
+ // Clear progress on successful completion
+ if (!error && !stopRequested) {
+  try { localStorage.removeItem(progressKey); } catch (e) {}
+ }
+
+ return { map, error, base, totalPages, pagesRead };
+ }
+
+// ======================================================================
+ // PDP PRESENCE CHECK (is the product available in the other market at all?)
+ // ======================================================================
+ const LOCALE_PREFIX = localeMatch ? "/" + localeMatch[1].toLowerCase() + "-" + localeMatch[2].toLowerCase() : "";
+ const pdpPresenceCache = new Map();
+
+// returns { exists: true | false | null (unknown), url, error }
+ async function checkPdpExists(candidates, numericId) {
+ let notFound = 0, unknown = 0, lastErr = "";
+ for (const url of candidates) {
+ if (blocked || stopRequested) { unknown++; lastErr = "stopped"; break; }
+
+ // Enhanced retry logic for PDP checks
+ let lastPdpError = "";
+ for (let attempt = 0; attempt < 3; attempt++) {
+  if (blocked || stopRequested) { unknown++; lastErr = "stopped"; break; }
+  try {
+   let res = await fetch(url, { credentials: "include", cache: "no-store", redirect: "follow" });
+
+   // Retry on rate limits and server errors with backoff
+   if (res.status === 403 || res.status === 429 || res.status >= 500) {
+    const backoff = Math.pow(2, attempt) * 2000;
+    if (attempt < 2) {
+     await sleep(backoff);
+     continue;
+    }
+    unknown++; lastErr = "HTTP " + res.status; break;
+   }
+
+   if (res.status === 404 || res.status === 410) { notFound++; lastErr = "HTTP " + res.status; break; }
+   if (!res.ok) { unknown++; lastErr = "HTTP " + res.status; break; }
+
+   const html = await res.text();
+   const idInFinalUrl = (res.url.match(PID_IN_HREF) || [])[1];
+   const finalHasId = idInFinalUrl && pidKey(idInFinalUrl) === numericId;
+   const doc = new DOMParser().parseFromString(html, "text/html");
+   const hasProductLd = [...doc.querySelectorAll('script[type="application/ld+json"]')]
+    .some(s => /"@type"\s*:\s*\[?\s*"Product"/i.test(s.textContent || ""));
+
+   if (finalHasId || hasProductLd) return { exists: true, url: res.url, error: "" };
+   notFound++; lastErr = "Page loaded but no product found (" + res.url + ")"; break;
+  } catch (e) {
+   lastPdpError = e.message;
+   if (attempt < 1) { // Retry once on network errors
+    await sleep(2000);
+    continue;
+   }
+   unknown++; lastErr = lastPdpError; break;
+  }
+ }
+ }
+ if (unknown === 0 && notFound > 0) return { exists: false, url: "", error: lastErr };
+ return { exists: null, url: "", error: lastErr };
+ }
+
+const ukPdpCandidates = p => {
+ const n = pidKey(p.id);
+ return [location.origin + "/p/P" + n, location.origin + "/p/p" + n];
+ };
+ // FR/GR product page format: /en-fr/<product-slug>/p/P61232963.html (slug comes from the UK product link)
+ const localPdpCandidates = p => {
+ const n = pidKey(p.id).replace(/\D/g, "");
+ let slug = "";
+ try { slug = new URL(p.url).pathname.split("/p/")[0].replace(/^\/+|\/+$/g, "").replace(/^[a-z]{2}-[a-z]{2}(\/|$)/i, ""); } catch (e) {}
+ const out = [];
+ if (slug) out.push(location.origin + LOCALE_PREFIX + "/" + slug + "/p/P" + n + ".html");
+ out.push(location.origin + LOCALE_PREFIX + "/p/P" + n + ".html");
+ return out;
+ };
+
+// Search the product ID on the site search (same as typing p61214409 in the M&S search box).
+ // Present = a product link with that numeric ID appears in the search results (or search redirects to the product).
+ async function checkPresenceViaSearch(searchUrl, numericId) {
+ if (blocked || stopRequested) return { exists: null, url: "", error: "stopped" };
+
+ // Enhanced retry logic with exponential backoff for transient failures
+ let lastError = "";
+ for (let attempt = 0; attempt < 4; attempt++) {
+  if (blocked || stopRequested) return { exists: null, url: "", error: "stopped" };
+  try {
+   let res = await fetch(searchUrl, { credentials: "include", cache: "no-store", redirect: "follow" });
+
+   // Handle rate limits with exponential backoff
+   if (res.status === 429 || res.status === 503) {
+    const backoff = Math.pow(2, attempt) * 2000; // 2s, 4s, 8s, 16s
+    log("Search HTTP " + res.status + " on attempt " + (attempt + 1) + "/4, backing off " + (backoff / 1000) + "s...");
+    await sleep(backoff);
+    if (attempt < 3) continue; // Retry
+    return { exists: null, url: "", error: "Search HTTP " + res.status + " (rate limited after 4 attempts)", rateLimited: true };
+   }
+
+   if (res.status === 403) {
+    blocked = true;
+    return { exists: null, url: "", error: "Search HTTP 403 (WAF blocked)", rateLimited: true };
+   }
+
+   if (!res.ok) {
+    lastError = "Search HTTP " + res.status;
+    if (attempt < 2) { // Retry on other 5xx errors
+     await sleep(2000);
+     continue;
+    }
+    return { exists: null, url: "", error: lastError };
+   }
+
+   const localeOf = u => { try { return (new URL(u).pathname.match(/^\/([a-z]{2}-[a-z]{2})\//i) || [])[1] || ""; } catch (e) { return ""; } };
+   if (localeOf(searchUrl).toLowerCase() !== localeOf(res.url).toLowerCase()) {
+    return { exists: null, url: "", error: "Search was redirected to another market (" + res.url + "); result ignored" };
+   }
+
+   const html = await res.text();
+   if (looksBlocked(res.status, "", html)) {
+    blocked = true;
+    return { exists: null, url: "", error: "WAF/rate-limit page detected during search", rateLimited: true };
+   }
+
+   const finalId = (res.url.match(PID_IN_HREF) || [])[1];
+   if (finalId && pidKey(finalId) === numericId) return { exists: true, url: res.url, error: "" };
+
+   const re = new RegExp("/p/[a-z]*0*" + numericId + "(?![0-9])", "i");
+   if (re.test(html)) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const a = [...doc.querySelectorAll('a[href*="/p/" i]')].find(x => re.test(x.getAttribute("href") || ""));
+    return { exists: true, url: a ? absoluteUrl(a.getAttribute("href"), res.url) : searchUrl, error: "" };
+   }
+
+   const hasAnyProductLinks = /\/p\/[a-z]*\d{6,}/i.test(html);
+   const noResultText = /\b0 items\b|no results|no products found|couldn'?t find|did not match|nothing matched/i.test(html);
+   if (hasAnyProductLinks || noResultText) return { exists: false, url: "", error: "Product " + numericId + " not in search results (" + searchUrl + ")" };
+   return { exists: null, url: "", error: "Search page had no product links (may be JavaScript-rendered): " + searchUrl };
+  } catch (e) {
+   lastError = "Search failed: " + e.message;
+   if (attempt < 2) { // Retry on network errors
+    await sleep(2000);
+    continue;
+   }
+  }
+ }
+ return { exists: null, url: "", error: lastError || "Search failed after retries" };
+ }
+
+// FR / GR: read the search URL from the search box of the CURRENT page (no guessing)
+ function detectMarketSearchBase() {
+ const fallback = { base: location.origin + LOCALE_PREFIX + "/search?searchTerm=", suffix: SEARCH_SUFFIX, source: "default (no search form found on page)" };
+ try {
+ const inputs = [...document.querySelectorAll('input[type="search"], input[name="q"], input[name*="search" i], input[placeholder*="search" i]')];
+ const inp = inputs.find(i => i.closest("form") && (i.offsetParent !== null || i.getBoundingClientRect().width > 0)) || inputs.find(i => i.closest("form"));
+ const form = inp && inp.closest("form");
+ if (!inp || !form || !inp.name) return fallback;
+ const action = new URL(form.getAttribute("action") || location.pathname, location.href);
+ const params = new URLSearchParams();
+ form.querySelectorAll('input[type="hidden"][name]').forEach(h => { if (h.name !== inp.name) params.set(h.name, h.value); });
+ const q = params.toString();
+ return { base: action.origin + action.pathname + "?" + (q ? q + "&" : "") + encodeURIComponent(inp.name) + "=", suffix: "", source: "page search form" };
+ } catch (e) { return fallback; }
+ }
+
+// exact M&S search URL format: /search?searchTerm=p61214409&intid=normal&searchType=normal
+ const SEARCH_SUFFIX = "&intid=normal&searchType=normal";
+
+// SEARCH ONLY: the site search is run with p<number> (e.g. p61232963). No zero-padded ID, no direct page URLs.
+ // UK: p61232963
+ // FR / GR: p61232963 first, then plain 61232963 if the first search finds nothing
+ async function presenceCheck(p, searchBase, alsoTryPlainNumber, pdpCandidates, suffix) {
+ const n = pidKey(p.id).replace(/\D/g, ""); // digits only: CLP61232963 / 000000000061232963 -> 61232963
+ const terms = ["p" + n];
+ if (alsoTryPlainNumber) terms.push(n);
+ const urls = [];
+ let last = null;
+ for (const t of terms) {
+ const url = searchBase + encodeURIComponent(t) + (suffix === undefined ? SEARCH_SUFFIX : suffix);
+ urls.push(url);
+ last = await checkPresenceViaSearch(url, n);
+ if (last.exists === true) break;
+ }
+ last.term = terms.join(" , ");
+ last.searchUrl = urls.join(" | ");
+ // search did not find it (e.g. sold-out products are often left out of search): open the product page directly
+ if (last.exists !== true && pdpCandidates && pdpCandidates.length) {
+ const d = await checkPdpExists(pdpCandidates, n);
+ last.searchUrl += " | PRODUCT PAGE: " + pdpCandidates.join(" | ");
+ if (d.exists === true) { d.term = last.term; d.searchUrl = last.searchUrl; return d; }
+ last.error += " | Product page check: " + (d.exists === false ? "not found" : "inconclusive") + " (" + d.error + ")";
+ if (d.exists === null && last.exists === false) last.exists = null; // page check failed: do not claim "missing"
+ }
+ return last;
+ }
+
+async function presenceFor(list, checkFn, label) {
+ let cursor = 0, done = 0, consecutiveRateLimits = 0, pausedOnce = false, rateLimitedAbort = false;
+
+ // Generate unique key for presence check progress
+ const presenceProgressKey = "mns_presence_progress_" + context.department + "_" + context.plp + "_" + label;
+
+ // Helper function to save progress
+ const saveProgress = () => {
+  try {
+   const cacheObj = {};
+   pdpPresenceCache.forEach((val, key) => { cacheObj[key] = val; });
+   localStorage.setItem(presenceProgressKey, JSON.stringify({
+    cursor,
+    done,
+    cache: cacheObj,
+    timestamp: Date.now()
+   }));
+  } catch (e) {
+   log("Could not save presence progress:", e.message);
+  }
+ };
+
+ // Try to resume from saved progress
+ try {
+  const saved = localStorage.getItem(presenceProgressKey);
+  if (saved) {
+   const savedData = JSON.parse(saved);
+   // Only resume if it's from the same day (to avoid stale data)
+   if (Date.now() - savedData.timestamp < 24 * 60 * 60 * 1000) {
+    cursor = savedData.cursor || 0;
+    done = savedData.done || 0;
+    // Restore cached results
+    for (const [key, val] of Object.entries(savedData.cache || {})) {
+     pdpPresenceCache.set(key, val);
+    }
+    // Restore results to products that were already checked
+    for (let i = 0; i < cursor && i < list.length; i++) {
+     const p = list[i];
+     const key = label + "|" + pidKey(p.id);
+     if (pdpPresenceCache.has(key)) {
+      p._presence = pdpPresenceCache.get(key);
+     }
+    }
+    log("Resuming", label, "check from item", cursor + 1, "of", list.length, "with", done, "already checked");
+   } else {
+    localStorage.removeItem(presenceProgressKey); // Clear stale progress
+   }
+  }
+ } catch (e) {
+  log("Could not resume presence progress:", e.message);
+  localStorage.removeItem(presenceProgressKey);
+ }
+ async function worker() {
+ while (cursor < list.length && !stopRequested && !blocked) {
+ const p = list[cursor++];
+ if (rateLimitedAbort) {
+  p._presence = { exists: null, url: "", error: "Skipped: site returned HTTP 503/429 rate limit" };
+  continue;
+ }
+ setProg(label + " " + (++done) + " of " + list.length);
+ const key = label + "|" + pidKey(p.id);
+ if (!pdpPresenceCache.has(key)) pdpPresenceCache.set(key, await checkFn(p));
+ p._presence = pdpPresenceCache.get(key);
+ if (p._presence?.rateLimited || /HTTP (?:429|503)/.test(p._presence?.error || "")) {
+  consecutiveRateLimits++;
+  if (consecutiveRateLimits >= 5 && !pausedOnce) {
+   pausedOnce = true;
+   log(label + ": HTTP 503/429 rate limit hit; pausing 10s before retrying...");
+   await sleep(10000);
+   consecutiveRateLimits = 0;
+  } else if (consecutiveRateLimits >= 10 && !pausedOnce) {
+   pausedOnce = true;
+   log(label + ": HTTP 503/429 rate limit hit; pausing 30s before retrying...");
+   await sleep(30000);
+   consecutiveRateLimits = 0;
+  } else if (consecutiveRateLimits >= 15) {
+   rateLimitedAbort = true;
+   log(label + ": persistent HTTP 503/429 rate limit; marking remaining items UNVERIFIED");
+  }
+ } else {
+  consecutiveRateLimits = 0;
+ }
+ // Save progress after each check
+ saveProgress();
+ await sleep(Math.max(150, CFG.pdpDelay));
+ }
+ }
+ await Promise.all(Array.from({ length: Math.min(2, list.length) }, () => worker()));
+
+ // Clear progress on successful completion (unless stopped or blocked)
+ if (!stopRequested && !blocked && !rateLimitedAbort) {
+  try { localStorage.removeItem(presenceProgressKey); } catch (e) {}
+  log("Cleared", label, "progress on successful completion");
+ }
+ }
+
+async function runNewInComparePhase() {
+ // FR/GR side: full list collected by the main scroll pass. No brand filter is applied or changed here.
+ const frMap = new Map();
+ byId.forEach((r, id) => frMap.set(pidKey(id), { id: id.toUpperCase(), name: r.productName || "", url: r.productURL }));
+
+ const uk = await fetchUkFiltered();
+ const frCount = frMap.size, ukCount = uk.map.size;
+ const mk = (status, p, source, reason, productUrl) => ({
+ "Status": status,
+ "Product Name": p?.name || "",
+ "Product ID": p?.id || "",
+ "Numeric Product ID": p?.id ? pidKey(p.id) : "",
+ "Product URL": productUrl || p?.url || "",
+ "Source Market": source,
+ "FR_GR Product Count": frCount,
+ "UK Product Count": ukCount,
+ "UK URL Checked": uk.base,
+ "Search Term Used": p?._presence?.term || "",
+ "Search URL Checked": p?._presence?.searchUrl || "",
+ "Reason": reason
+ });
+
+ if (!frCount) { cmpRows.push(mk("FR_GR_LIST_EMPTY", null, MARKET, "No " + MARKET + " products were collected")); return; }
+ if (!ukCount) { cmpRows.push(mk("UK_PAGE_NOT_LOADED", null, "UK", uk.error || "No UK products found")); return; }
+
+ const matched = [], missingInUk = [], missingInFr = [];
+ frMap.forEach((p, id) => (uk.map.has(id) ? matched : missingInUk).push(p));
+ uk.map.forEach((p, id) => { if (!frMap.has(id)) missingInFr.push(p); });
+
+ // Is the missing product available in the other market at all?
+ if (!CFG.skipNewInPresence) {
+  const cap = CFG.maxPresenceChecks > 0 ? CFG.maxPresenceChecks : Infinity;
+  const ukCheckList = missingInUk.slice(0, cap);
+  const frCheckList = missingInFr.slice(0, cap);
+  if (missingInUk.length > cap) log("Capping UK presence checks to " + cap + " of " + missingInUk.length + " missing items");
+  if (missingInFr.length > cap) log("Capping " + MARKET + " presence checks to " + cap + " of " + missingInFr.length + " missing items");
+  await presenceFor(ukCheckList, p => presenceCheck(p, location.origin + "/search?searchTerm=", false), "Searching UK site for product");
+  const ms = detectMarketSearchBase();
+  log(MARKET + " search endpoint (" + ms.source + "):", ms.base + "p<ID>" + ms.suffix);
+  await presenceFor(frCheckList, p => presenceCheck(p, ms.base, true, localPdpCandidates(p), ms.suffix), "Searching " + MARKET + " site for product");
+ }
+
+ const notes = [];
+ if (exp !== null && loaded() < exp) notes.push(MARKET + " list may be incomplete (" + loaded() + " of " + exp + " cards loaded)");
+ if (uk.error) notes.push("UK list may be incomplete: " + uk.error);
+ if (uk.pagesRead < uk.totalPages) notes.push("UK pages read " + uk.pagesRead + " of " + uk.totalPages);
+ if (!matched.length) notes.push("0 products matched - Product ID format may differ between markets, or the UK filter URL is wrong");
+ const noteTxt = notes.length ? " | " + notes.join(" | ") : "";
+ const brandTxt = " | UK Brand filter: " + UK_BRAND_VALUES.join(", ") + " (no filter on " + MARKET + ")";
+
+ // FR/GR product NOT in UK Just Arrived
+ missingInUk.forEach(p => {
+ const pr = p._presence;
+ if (pr?.exists === true) {
+ cmpRows.push(mk("Present in UK, But Missing in New In", p, MARKET,
+ "Product exists in " + MARKET + " New In and it is found on the UK site by searching its ID (" + pr.url + "), but it is not listed in UK Just Arrived" + brandTxt + noteTxt, p.url));
+ } else {
+ const why = pr?.exists === false ? "UK product page not found (" + pr.error + ")"
+ : "UK product page check inconclusive (" + (pr?.error || "not checked") + ")";
+ cmpRows.push(mk(pr?.exists === false ? "MISSING_IN_UK" : "MISSING_IN_UK (UNVERIFIED)", p, MARKET,
+ "Product ID exists in " + MARKET + " New In but not in UK Just Arrived; " + why + brandTxt + noteTxt));
+ }
+ });
+
+ // UK Just Arrived product NOT in FR/GR New In
+ missingInFr.forEach(p => {
+ const pr = p._presence;
+ if (pr?.exists === true) {
+ cmpRows.push(mk("Present in " + MARKET + ", But Missing in New In", p, "UK",
+ "Product exists in UK Just Arrived and it is found on the " + MARKET + " site by searching its ID (" + pr.url + "), but it is not listed in " + MARKET + " New In" + brandTxt + noteTxt));
+ } else {
+ const why = pr?.exists === false ? MARKET + " product page not found (" + pr.error + ")"
+ : MARKET + " product page check inconclusive (" + (pr?.error || "not checked") + ")";
+ cmpRows.push(mk(pr?.exists === false ? "MISSING_IN_" + MARKET : "MISSING_IN_" + MARKET + " (UNVERIFIED)", p, "UK",
+ "Product ID exists in UK Just Arrived but not in " + MARKET + " New In; " + why + brandTxt + noteTxt));
+ }
+ });
+
+ matched.forEach(p => cmpRows.push(mk("MATCHED", p, MARKET + " & UK",
+ "Product ID found in both " + MARKET + " New In and UK Just Arrived")));
+
+ const cnt = s => cmpRows.filter(r => r.Status === s).length;
+ console.table([{
+ market: MARKET, frUnique: frCount, frExpected: exp ?? "Unknown", ukUnique: ukCount, ukPages: uk.pagesRead + "/" + uk.totalPages,
+ matched: matched.length,
+ presentInUK_missingInNewIn: cnt("Present in UK, But Missing in New In"),
+ presentInFR_missingInNewIn: cnt("Present in " + MARKET + ", But Missing in New In"),
+ missingInUK: cnt("MISSING_IN_UK"),
+ ["missingIn" + MARKET]: cnt("MISSING_IN_" + MARKET),
+ missingInUK_unverified: cnt("MISSING_IN_UK (UNVERIFIED)"),
+ ["missingIn" + MARKET + "_unverified"]: cnt("MISSING_IN_" + MARKET + " (UNVERIFIED)"),
+ totalIssues: cnt("MISSING_IN_UK") + cnt("MISSING_IN_" + MARKET) + cnt("MISSING_IN_UK (UNVERIFIED)") + cnt("MISSING_IN_" + MARKET + " (UNVERIFIED)")
+ }]);
+ log("UK filtered URL used:", uk.base);
+ }
+
+async function fetchTimeout(url) {
+ const c=new AbortController();
+ const t=setTimeout(()=>c.abort(),CFG.pdpTimeout);
+ try {
+ return await fetch(url,{ credentials:"include", headers:{Accept:"text/html"}, signal:c.signal });
+ } finally { clearTimeout(t); }
+ }
+
+// ======================================================================
+ // PDP DESCRIPTION CHECK (Script 1)
+ // ======================================================================
+ function descriptions(doc) {
+ const out=[];
+ const selectors=[
+ ".editors-notes",".product-description",'[data-testid*="description" i]','[data-test*="description" i]',
+ '[id*="product-description" i]','[class*="product-description" i]','[aria-labelledby*="description" i]',
+ '[class*="description-content" i]','[class*="description_text" i]'
+ ];
+ for(const selector of selectors) {
+ for(const e of doc.querySelectorAll(selector)) {
+ const t=(e.textContent||"").replace(/\s+/g," ").trim();
+ if(t.length>=20&&t.length<15000) out.push(t);
+ }
+ }
+ const bodyText=(doc.body?.innerText||doc.body?.textContent||"").replace(/\s+/g," ").trim();
+ const sectionMatch=bodyText
+ if(sectionMatch&&sectionMatch[1]&&sectionMatch[1].length>=20) out.push(sectionMatch[1].trim());
+
+ const meta=doc.querySelector('meta[name="description"], meta[property="og:description"]');
+ if(meta?.content&&meta.content.trim().length>=20) out.push(meta.content.trim());
+
+ for(const sc of doc.querySelectorAll('script[type="application/ld+json"]')) {
+ try {
+ const p=JSON.parse(sc.textContent||"{}");
+ const q=Array.isArray(p)?[...p]:[p];
+ while(q.length) {
+ const o=q.shift();
+ if(!o||typeof o!=="object")continue;
+ if(Array.isArray(o)) { q.push(...o); continue; }
+ if(Array.isArray(o["@graph"])) q.push(...o["@graph"]);
+ const ty=[].concat(o["@type"]||[]).map(normalise);
+ if(ty.includes("product")&&typeof o.description==="string") out.push(o.description);
+ }
+ } catch(e) {}
+ }
+ return [...new Set(out.map(t=>t.replace(/\s+/g," ").trim()).filter(t=>t.length>=20))];
+ }
+
+const contextual=["wear with","worn with","pair with","paired with","style with","styled with","sold separately","model wears","complete the look with"];
+
+function cleanDescription(t) {
+ let n=normalise(t);
+ for(const p of contextual) n=n.replace(new RegExp(esc(normalise(p))+".{0,60}","gi")," ");
+ return n;
+ }
+
+const MATERIAL_OVERRIDE_RULES = {
+ women: {
+ "jumpers and cardigans": {
+ materialTerms:["knitted","knit","crochet","knitted for comfort"],
+ allowedBaseTerms:["top","polo top","rugby top","vest","waistcoat","jacket","bomber jacket","hoodie","sweatshirt"],
+ excludedBaseTerms:["dress","midi dress","maxi dress","mini dress","skirt","trousers","jeans","shorts","jumpsuit","swimsuit","bikini"]
+ }
+ }
+ };
+
+function findLiteralTerms(text,terms) {
+ const value=normalise(text);
+ return (terms||[]).filter(term=>{ const p=termRegex(term); return p&&p.test(value); });
+ }
+
+function checkMaterialOverride(pName,pDesc) {
+ const departmentRules=MATERIAL_OVERRIDE_RULES[context.department]||{};
+ const canonicalPlp=normalise(context.plp)
+ .replace(/^(women(?:'s| s)?|men(?:'s| s)?|kids and baby|kids baby|lingerie)\s+/,"").trim();
+ const key=Object.keys(departmentRules).find(k=>canonicalPlp===k||canonicalPlp.includes(k)||k.includes(canonicalPlp));
+ const mr=key?departmentRules[key]:null;
+ if(!mr) return null;
+
+ const excluded=findLiteralTerms(pName,mr.excludedBaseTerms);
+ if(excluded.length) return { status:"MISMATCH", reason:"Title detected excluded product type: "+excluded.join(", ") };
+
+ const baseMatches=findLiteralTerms(pName,mr.allowedBaseTerms);
+ const materialMatches=findLiteralTerms(pDesc,mr.materialTerms);
+
+ if(baseMatches.length&&materialMatches.length) {
+ return {
+ status:"RELEVANT",
+ reason:"PDP material signal matched: "+materialMatches.join(", ")+"; allowed base product type matched: "+baseMatches.join(", ")
+ };
+ }
+ return null;
+ }
+
+async function checkPDP(row) {
+ const key=row.productID||row.productURL;
+ if(pdpCache.has(key))return pdpCache.get(key);
+
+ const evalCleaned = cleaned => {
+  const mo=checkMaterialOverride(row.productName,cleaned);
+  if(mo) return mo;
+  const cr=classify(cleaned,"PDP description");
+  if(cr.unresolved) return { status:"MISMATCH", reason:"No allowed product type found in title or PDP product description" };
+  return cr;
+ };
+
+ if (typeof window.__MNS_GET_PDP_DESC === "function") {
+  try {
+   const shared = await window.__MNS_GET_PDP_DESC(key);
+   if (shared) {
+    let sr;
+    if (!shared.ok) sr = { status:"MISMATCH", reason:"Manual review required: PDP returned HTTP "+shared.status };
+    else if (!shared.cleaned) sr = { status:"MISMATCH", reason:"Manual review required: PDP description could not be extracted" };
+    else sr = evalCleaned(shared.cleaned);
+    pdpCache.set(key, sr);
+    return sr;
+   }
+  } catch {}
+ }
+
+ let r;
+ try {
+ const res=await fetchTimeout(row.productURL);
+ if(!res.ok) {
+ r={ status:"MISMATCH", reason:"Manual review required: PDP returned HTTP "+res.status };
+ if (typeof window.__MNS_SET_PDP_DESC === "function") window.__MNS_SET_PDP_DESC(key, { ok: false, status: res.status, cleaned: "" }).catch(()=>{});
+ } else {
+ const html=await res.text();
+ const d=descriptions(new DOMParser().parseFromString(html,"text/html"));
+ if(!d.length) {
+ r={ status:"MISMATCH", reason:"Manual review required: PDP description could not be extracted" };
+ if (typeof window.__MNS_SET_PDP_DESC === "function") window.__MNS_SET_PDP_DESC(key, { ok: true, status: res.status, cleaned: "" }).catch(()=>{});
+ } else {
+ const cleaned=cleanDescription(d.join(" "));
+ if (typeof window.__MNS_SET_PDP_DESC === "function") window.__MNS_SET_PDP_DESC(key, { ok: true, status: res.status, cleaned }).catch(()=>{});
+ r=evalCleaned(cleaned);
+ }
+ }
+ } catch(e) {
+ r={ status:"MISMATCH", reason:"PDP validation error: "+(e.name==="AbortError"?"request timed out":e.message||String(e)) };
+ console.error("[M&S PDP Validation Error]",row.productID,e);
+ }
+ pdpCache.set(key,r);
+ return r;
+ }
+
+function expected() {
+ // 1) dedicated result-count elements (outside the filter dropdowns)
+ const sels=['[class*="result-count" i]','[class*="results-count" i]','[class*="search-result-count" i]','[data-testid*="result-count" i]'];
+ for(const sel of sels) {
+ for(const el of document.querySelectorAll(sel)) {
+ if(el.closest(".plp-filter-dropdown")) continue;
+ const m=(el.textContent||"").match(/(\d[\d,]*)/);
+ if(m&&Number(m[1].replace(/,/g,""))>0) return Number(m[1].replace(/,/g,""));
+ }
+ }
+ // 2) text fallback: largest "N results/items/products" that is not a bag/basket counter
+ const t=document.body.innerText||"";
+ let best=null;
+ const re=/(\d{1,3}(?:[,.\u00a0\u202f ]\d{3})+|\d+)\s*(results|items|products|resultats|résultats|articles|produits|αποτελέσματα|αποτελεσματα|προϊόντα|προιοντα)(?![a-zα-ωά-ώ])/gi;
+ let m;
+ while((m=re.exec(t))) {
+ const ctx=t.slice(Math.max(0,m.index-25),m.index+m[0].length+25);
+ if(/\b(bag|basket|cart|panier|καλάθι)\b/i.test(ctx)) continue;
+ const n=Number(m[1].replace(/[,.\u00a0\u202f ]/g,""));
+ if(n>0&&(best===null||n>best)) best=n;
+ }
+ if(best!==null) return best;
+ const m2=t.match(/(?:showing|affichage|εμφάνιση)?\s*\d+\s*[-–]\s*\d+\s+(?:of|sur|από)\s+(\d[\d,]*)/i);
+ return m2?Number(m2[1].replace(/,/g,"")):null;
+ }
+ const exp=expected();
+ const loadTarget=(exp!==null&&exp>0)?Math.floor(exp*CFG.coverageTarget):null;
+ // products loaded = product cards on the page (NOT unique IDs: the same product ID can appear in several cards)
+ const uncapturedRows=[];
+ const UNCAP_COLS=["Card Position","Card Key","Link Count","First Hrefs","Card Text","Card HTML"];
+ const countRows=[];
+ const COUNT_COLS=["Department","Subcategory","Market","PLP_URL","Displayed Count","Product Cards Loaded","Product Link Occurrences","Unique Product IDs","Unique Numeric IDs","Cards Without Product Link","Difference (Displayed - Cards)","Status","Load Result","Reason"];
+ let apiCardsTotal=0;
+ let usedApiPagination=false;
+ const loaded=()=>Math.max(cards().length,apiCardsTotal,rows.length>0?cards().length:0,byId.size);
+
+// ======================================================================
+ // FILTER VALIDATION (Script 1)
+ // ======================================================================
+ let filterRows = [];
+ const FILTER_COLS = ["mainCategory","PLP_URL","subcategory","filterName","filterValue","count","status","reason"];
+ const RELEVANCE_FILTERS = ["product type", "product style"];
+ const GENERIC_WORDS = new Set(["fit", "length"]);
+
+function singular(w) {
+ if (w.length <= 3) return w;
+ if (/[^aeiou]ies$/.test(w)) return w.slice(0, -3) + "y";
+ if (/(ches|shes|xes|zes|sses)$/.test(w)) return w.slice(0, -2);
+ if (/s$/.test(w) && !/(ss|us|is)$/.test(w)) return w.slice(0, -1);
+ return w;
+ }
+ const exactKey = v => normalise(v);
+ const canonKey = v => normalise(v).split(" ").filter(Boolean).map(singular).join(" ");
+ const nearKey = v => {
+ const w = canonKey(v).split(" ").filter(x => !GENERIC_WORDS.has(x));
+ return w.length ? w.join(" ") : canonKey(v);
+ };
+
+function groupBy(list, keyFn) {
+ const m = new Map();
+ list.forEach(o => {
+ const k = keyFn(o.value);
+ if (!k) return;
+ if (!m.has(k)) m.set(k, []);
+ m.get(k).push(o);
+ });
+ return m;
+ }
+
+function classifyFilterValue(text) {
+ if (!rule) return { status: "REVIEW", reason: "No configured rule for this PLP" };
+ if (rule.acceptAny) return { status: "RELEVANT", reason: "Mixed-product collection: no restriction" };
+ const types = detectTypes(text);
+ const denied = types.filter(t => (rule.deny || []).includes(t));
+ if (denied.length) return { status: "MISMATCH", reason: "Filter value matches excluded product type: " + denied.join(", ") };
+ const allowed = types.filter(t => (rule.allow || []).includes(t));
+ if (allowed.length) return { status: "RELEVANT", reason: "Allowed product type: " + allowed.join(", ") };
+ if (types.length) return { status: "MISMATCH", reason: "Product type not allowed for this PLP: " + types.join(", ") };
+ return { status: "REVIEW", reason: "No known product type recognised in filter value; manual review" };
+ }
+
+async function validateFilters() {
+ let blocks = [...document.querySelectorAll(".plp-filter-dropdown")];
+ if (!blocks.length) {
+ const more = [...document.querySelectorAll("a,button,span")].find(e => /^show all filters$/i.test((e.textContent || "").trim()));
+ if (more) { more.click(); await sleep(CFG.filterClickDelay ?? 1000); }
+ blocks = [...document.querySelectorAll(".plp-filter-dropdown")];
+ }
+
+ const out = [];
+ const summary = [];
+ const seenNames = new Map();
+ const base = { mainCategory: context.department, PLP_URL: location.href, subcategory: context.plp };
+
+ if (!blocks.length) {
+ out.push({ ...base, filterName: "(none)", filterValue: "", count: "", status: "REVIEW", reason: "No filter blocks (.plp-filter-dropdown) found on the page" });
+ return out;
+ }
+
+ for (const b of blocks) {
+ const name = (b.querySelector(".filter-elipsis")?.textContent || b.querySelector("button")?.getAttribute("title") || b.dataset.refinementAttribute || "").replace(/\s+/g, " ").trim();
+ const facetId = b.querySelector("button")?.dataset.facetid || "";
+ const nameKey = normalise(name);
+
+ if (seenNames.has(nameKey) && seenNames.get(nameKey) !== facetId) {
+ out.push({ ...base, filterName: name, filterValue: "(filter block)", count: "", status: "DUPLICATE", reason: "Filter '" + name + "' appears more than once on the page" });
+ }
+ seenNames.set(nameKey, facetId);
+
+ const checkRelevance = RELEVANCE_FILTERS.includes(nameKey);
+
+ const opts = [...b.querySelectorAll("li.filters-checkbox")].map(li => {
+ const input = li.querySelector("input[type=checkbox]");
+ const value = (input?.dataset.value ?? li.querySelector(".facet-value")?.textContent ?? li.getAttribute("title") ?? "").replace(/\s+/g, " ").trim();
+ const countTxt = li.querySelector(".product-count")?.textContent || "";
+ const digits = countTxt.replace(/[^\d]/g, "");
+ return { value, filterValueKey: input?.dataset.filtervalue || "", count: digits === "" ? null : Number(digits) };
+ });
+
+ if (!opts.length) {
+ out.push({ ...base, filterName: name, filterValue: "", count: "", status: "REVIEW", reason: "Filter has no options" });
+ summary.push({ Filter: name, Options: 0, Duplicates: 0, Mismatch: 0, Review: 1, CountIssues: 0 });
+ continue;
+ }
+
+ const exactG = groupBy(opts, exactKey);
+ const canonG = groupBy(opts, canonKey);
+ const nearG = groupBy(opts, nearKey);
+
+ const fvMap = new Map();
+ opts.forEach(o => {
+ if (!o.filterValueKey) return;
+ if (!fvMap.has(o.filterValueKey)) fvMap.set(o.filterValueKey, []);
+ fvMap.get(o.filterValueKey).push(o);
+ });
+
+ const describe = (list, self) => list.filter(x => x !== self)
+ .map(x => '"' + x.value + '"' + (x.count !== null ? " (" + x.count + ")" : "")).join(", ");
+
+ let dupCount = 0, misCount = 0, revCount = 0, cntCount = 0;
+
+ for (const o of opts) {
+ const dup = [], relReasons = [], cnt = [];
+ let relStatus = "";
+
+ const eg = exactG.get(exactKey(o.value)) || [];
+ const cg = canonG.get(canonKey(o.value)) || [];
+ const ng = nearG.get(nearKey(o.value)) || [];
+ const fg = fvMap.get(o.filterValueKey) || [];
+
+ if (eg.length > 1) dup.push("Exact duplicate value, appears " + eg.length + " times in this filter");
+ else if (cg.length > 1) dup.push("Singular/plural duplicate of " + describe(cg, o));
+ else if (ng.length > 1) dup.push("Near duplicate of " + describe(ng, o));
+ if (fg.length > 1 && eg.length <= 1) dup.push("Same internal filter value as " + describe(fg, o));
+
+ if (checkRelevance) {
+ const r = classifyFilterValue(o.value);
+ relStatus = r.status;
+ relReasons.push(r.reason);
+ }
+
+ if (o.count === null) cnt.push("No product count shown");
+ else if (o.count === 0) cnt.push("Count is 0");
+ else if (exp !== null && o.count > exp) cnt.push("Count " + o.count + " exceeds total results " + exp);
+
+ let status = dup.length ? "DUPLICATE" : "OK";
+
+ if (dup.length) dupCount++;
+ if (relStatus === "MISMATCH") misCount++;
+ if (relStatus === "REVIEW") revCount++;
+ if (cnt.length) cntCount++;
+
+ const reasons = [...relReasons, ...dup, ...cnt];
+ if (!reasons.length) reasons.push("No issues");
+
+ out.push({ ...base, filterName: name, filterValue: o.value, count: o.count === null ? "" : o.count, status, reason: reasons.join("; ") });
+ }
+
+ summary.push({ Filter: name, Options: opts.length, Duplicates: dupCount, Mismatch: misCount, Review: revCount, CountIssues: cntCount });
+ }
+
+ console.log("[M&S Filter Validator] Filter summary");
+ console.table(summary);
+ return out;
+ }
+
+// ======================================================================
+ // CSV HELPER
+ // ======================================================================
+ function downloadCsv(rowsIn, cols, filename) {
+ const q = v => '"' + String(v ?? "").replace(/"/g, '""').replace(/\r?\n/g, " ") + '"';
+ const csv = [cols.map(q).join(","), ...rowsIn.map(r => cols.map(c => q(r[c])).join(","))].join("\r\n");
+ if (typeof window.__MNS_ON_EXPORT === "function") {
+  window.__MNS_ON_EXPORT("csv", filename, "\uFEFF" + csv);
+  return;
+ }
+ const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
+ const u = URL.createObjectURL(blob);
+ const a = document.createElement("a");
+ a.href = u;
+ a.download = filename;
+ document.body.appendChild(a);
+ a.click();
+ a.remove();
+ setTimeout(() => URL.revokeObjectURL(u), 5000);
+ }
+
+const safeFilename = v => String(v || "").replace(/[^a-z0-9]+/gi, "_").replace(/^_+|_+$/g, "").slice(0, 80) || "Unknown";
+
+ // ======================================================================
+ // ======================================================================
+// SELF-CONTAINED HTML REPORT
+ // Covers every validation dataset and every error/exception captured by this run.
+ // ======================================================================
+ function downloadHtmlReport(html, filename) {
+ if (typeof window.__MNS_ON_EXPORT === "function") {
+  window.__MNS_ON_EXPORT("html", filename, html);
+  return;
+ }
+ const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+ const u = URL.createObjectURL(blob);
+ const a = document.createElement("a");
+ a.href = u;
+ a.download = filename;
+ document.body.appendChild(a);
+ a.click();
+ a.remove();
+ setTimeout(() => URL.revokeObjectURL(u), 8000);
+ }
+ function htmlEsc(v) {
+ return String(v ?? "").replace(/[&<>"']/g, ch => ({
+ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+ }[ch]));
+ }
+ function htmlStatus(v) {
+ const x = String(v ?? "").toUpperCase();
+ if (/RELEVANT|MATCHED|PRESENT_IN_UK|^MATCH$|^OK$/.test(x) && !/MISSING|MISMATCH|PARTIAL|NOT_/.test(x)) return "pass";
+ if (/MISMATCH|MISSING|401|ERROR|FAILED|NOT_FOUND|FEWER|MORE_THAN|UNCAPTURED|BLOCK/.test(x)) return "fail";
+ if (/REVIEW|DUPLICATE|COUNT_ISSUE|PARTIAL|RECOVERED|UNVERIFIED|NO_DISPLAYED/.test(x)) return "warn";
+ return "neutral";
+ }
+ function htmlTable(title, data, cols, emptyMessage, openByDefault=false) {
+ const rowsSafe = Array.isArray(data) ? data : [];
+ const columns = cols?.length ? cols : (rowsSafe[0] ? Object.keys(rowsSafe[0]) : []);
+ const head = columns.map(c => `<th>${htmlEsc(c)}</th>`).join("");
+ const body = rowsSafe.map(r => {
+ const statusValue = r.status ?? r.Status ?? "";
+ const cls = htmlStatus(statusValue);
+ return `<tr class="${cls}">${columns.map(c => {
+ const value = r[c] ?? "";
+ const text = htmlEsc(value);
+ return `<td title="${text}">${text}</td>`;
+ }).join("")}</tr>`;
+ }).join("");
+ return `<details ${openByDefault ? "open" : ""} class="report-section">
+ <summary><span>${htmlEsc(title)}</span><b>${rowsSafe.length}</b></summary>
+ <div class="table-tools"><input type="search" placeholder="Search this table..." oninput="filterReportTable(this)"></div>
+ <div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body || `<tr><td colspan="${Math.max(1,columns.length)}" class="empty">${htmlEsc(emptyMessage || "No records")}</td></tr>`}</tbody></table></div>
+ </details>`;
+ }
+ function generateHtmlReport(final401, date) {
+ const productCols=["mainCategory","PLP_URL","subcategory","productName","productID","productURL","status","reason"];
+ const issueProductRows=rows.filter(r => r.status !== "RELEVANT" || /^Duplicate product ID;/.test(r.reason || ""));
+ const duplicateRows=rows.filter(r => /^Duplicate product ID;/.test(r.reason || ""));
+ const recoveredRows=rows.filter(r => r.status === "RECOVERED");
+ const uncapturedProductRows=rows.filter(r => r.status === "UNCAPTURED");
+ const filterIssues=filterRows.filter(r => r.status === "DUPLICATE");
+ const contentIssues=ccRows.filter(r => r.status !== "PRESENT_IN_UK");
+ const comparisonIssues=cmpRows.filter(r => r.Status !== "MATCHED");
+ const zeroRows=zero.map(z => ({"Card":z.card,"Text":z.text}));
+ const runtimeRows=[];
+ if (scanError) runtimeRows.push({Type:"SCRIPT_ERROR",Message:scanError});
+ if (blocked) runtimeRows.push({Type:"WAF_BLOCK",Message:"The site/WAF blocked one or more requests. Results may be partial."});
+ if (stopRequested) runtimeRows.push({Type:"STOPPED",Message:"The run was manually stopped. Results are partial."});
+ if (!runtimeRows.length) runtimeRows.push({Type:"NONE",Message:"No script-level error, manual stop, or WAF block was recorded."});
+ const relevant=rows.filter(r => r.status === "RELEVANT").length;
+ const mismatch=rows.filter(r => r.status === "MISMATCH").length;
+ const coverage=exp ? Math.round(loaded()/exp*100) : null;
+ const allIssueTotal=issueProductRows.length+filterIssues.length+final401.length+contentIssues.length+comparisonIssues.length+uncapturedRows.length+zeroRows.length+(scanError?1:0)+(blocked?1:0);
+ const generatedAt=new Date().toLocaleString();
+ const kpis=[
+ ["Displayed products",exp ?? "Unknown","neutral"],
+ ["Unique product IDs",byId.size,"neutral"],
+ ["Load coverage",coverage===null?"Unknown":coverage+"%",coverage===null?"warn":coverage>=100?"pass":coverage>=Math.round(CFG.coverageTarget*100)?"warn":"fail"],
+ ["Relevant",relevant,"pass"],
+ ["Product mismatches",mismatch,mismatch?"fail":"pass"],
+ ["Duplicate occurrences",duplicateRows.length,duplicateRows.length?"warn":"pass"],
+ ["Recovered cards",recoveredRows.length,recoveredRows.length?"warn":"pass"],
+ ["Uncaptured products",uncapturedProductRows.length,uncapturedProductRows.length?"fail":"pass"],
+ ["Filter issues",filterIssues.length,filterIssues.length?"fail":"pass"],
+ ["HTTP 401",final401.length,final401.length?"fail":"pass"],
+ ["Content-card issues",contentIssues.length,contentIssues.length?"fail":"pass"],
+ ["New In comparison issues",comparisonIssues.length,comparisonIssues.length?"fail":"pass"],
+ ["All issue records",allIssueTotal,allIssueTotal?"fail":"pass"]
+ ];
+ const kpiHtml=kpis.map(([label,value,cls])=>`<div class="kpi ${cls}"><span>${htmlEsc(label)}</span><strong>${htmlEsc(value)}</strong></div>`).join("");
+ const statusSummary=[
+ {Validation:"Product relevance",Total:rows.length,Issues:issueProductRows.length,Status:issueProductRows.length?"ISSUES":"PASS"},
+ {Validation:"Filters",Total:filterRows.length,Issues:filterIssues.length,Status:filterIssues.length?"ISSUES":"PASS"},
+ {Validation:"Product count",Total:countRows.length,Issues:countRows.filter(r=>r.Status!=="MATCH").length,Status:countRows.some(r=>r.Status!=="MATCH")?"ISSUES":"PASS"},
+ {Validation:"HTTP 401",Total:imgById.size,Issues:final401.length,Status:final401.length?"ISSUES":"PASS"},
+ {Validation:"Content cards",Total:ccRows.length,Issues:contentIssues.length,Status:contentIssues.length?"ISSUES":"PASS"},
+ {Validation:"New In comparison",Total:cmpRows.length,Issues:comparisonIssues.length,Status:comparisonIssues.length?"ISSUES":"PASS"}
+ ];
+ return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>M&amp;S Validation Report - ${htmlEsc(context.department)} - ${htmlEsc(context.plp)}</title>
+ <style>
+ :root{--ink:#202124;--muted:#667085;--line:#d9dee7;--bg:#f4f6f8;--card:#fff;--pass:#147d45;--fail:#b42318;--warn:#b54708;--navy:#19324d}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 Arial,sans-serif}.hero{background:linear-gradient(135deg,#13293d,#28536b);color:#fff;padding:28px 5vw}.hero h1{margin:0 0 8px;font-size:28px}.hero p{margin:4px 0;color:#eaf2f6}.container{width:min(1500px,94vw);margin:20px auto 60px}.notice{background:#fff;border-left:5px solid var(--navy);padding:14px 16px;margin-bottom:16px;box-shadow:0 1px 4px #0001}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:16px 0}.kpi{background:#fff;border:1px solid var(--line);border-top:4px solid #7b8794;border-radius:8px;padding:14px;box-shadow:0 2px 8px #0000000c}.kpi span{display:block;color:var(--muted);font-size:12px}.kpi strong{display:block;font-size:24px;margin-top:4px}.kpi.pass{border-top-color:var(--pass)}.kpi.fail{border-top-color:var(--fail)}.kpi.warn{border-top-color:var(--warn)}h2{margin:28px 0 10px}.report-section{background:#fff;border:1px solid var(--line);border-radius:8px;margin:12px 0;overflow:hidden}.report-section summary{cursor:pointer;padding:14px 16px;background:#f9fafb;display:flex;justify-content:space-between;font-size:16px}.report-section summary b{background:#e9eef3;border-radius:20px;padding:2px 10px}.table-tools{padding:10px 12px;border-top:1px solid var(--line)}.table-tools input{width:min(420px,100%);padding:9px 11px;border:1px solid #b8c1cc;border-radius:6px}.table-wrap{overflow:auto;max-height:620px;border-top:1px solid var(--line)}table{border-collapse:collapse;width:100%;min-width:850px}th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #e7eaf0;vertical-align:top;max-width:420px;overflow-wrap:anywhere}th{position:sticky;top:0;background:#eef2f6;z-index:1}tr.fail td:first-child{box-shadow:inset 4px 0 var(--fail)}tr.warn td:first-child{box-shadow:inset 4px 0 var(--warn)}tr.pass td:first-child{box-shadow:inset 4px 0 var(--pass)}.empty{text-align:center;color:var(--muted);padding:24px}.legend{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}.footer{color:var(--muted);margin-top:24px;font-size:12px}@media print{body{background:#fff}.container{width:100%;margin:0}.report-section{break-inside:avoid}.table-wrap{max-height:none;overflow:visible}.table-tools{display:none}}
+ </style></head><body>
+ <header class="hero"><h1>M&amp;S Combined PLP Validation Report</h1><p><b>${htmlEsc(context.department)} &gt; ${htmlEsc(context.plp)}</b> | Market: ${htmlEsc(MARKET)}</p><p>PLP: ${htmlEsc(location.href)}</p><p>Generated: ${htmlEsc(generatedAt)} | Report date: ${htmlEsc(date)}</p></header>
+ <main class="container"><div class="notice"><b>Report scope:</b> product relevance, duplicates, recovered/uncaptured cards, filters, displayed count, HTTP 401 images, content cards, New In market comparison, loading diagnostics, WAF/runtime errors and zero-link cards.</div>
+ <div class="legend"><span><i class="dot" style="background:var(--pass)"></i>Pass</span><span><i class="dot" style="background:var(--warn)"></i>Review/warning</span><span><i class="dot" style="background:var(--fail)"></i>Error/issue</span></div>
+ <section class="kpis">${kpiHtml}</section>
+ <h2>Validation overview</h2>${htmlTable("Validation status summary",statusSummary,["Validation","Total","Issues","Status"],"No summary",true)}
+ <h2>Errors and issues</h2>
+ ${htmlTable("Runtime, WAF and stop status",runtimeRows,["Type","Message"],"No runtime issues",true)}
+ ${htmlTable("Product errors, warnings and duplicates",issueProductRows,productCols,"No product issues",true)}
+ ${htmlTable("Filter errors and warnings",filterIssues,FILTER_COLS,"No filter issues",true)}
+ ${htmlTable("Product count validation",countRows,COUNT_COLS,"No count result",true)}
+ ${htmlTable("Cards without an original product link",uncapturedRows,UNCAP_COLS,"No uncaptured cards",uncapturedRows.length>0)}
+ ${htmlTable("Zero-link card diagnostics",zeroRows,["Card","Text"],"No zero-link cards",zeroRows.length>0)}
+ ${htmlTable("HTTP 401 image errors",final401,["Main Category","Subcategory","Product Name","Product ID","Product URL"],"No HTTP 401 errors",final401.length>0)}
+ ${htmlTable("Content-card errors and differences",contentIssues,CC_COLS,"No content-card issues",contentIssues.length>0)}
+ ${htmlTable("New In comparison errors and differences",comparisonIssues,CMP_COLS,"No comparison issues",comparisonIssues.length>0)}
+ <h2>Complete data</h2>
+ ${htmlTable("All product validation rows",rows,productCols,"No products")}
+ ${htmlTable("All filter validation rows",filterRows,FILTER_COLS,"No filters")}
+ ${htmlTable("All content-card results",ccRows,CC_COLS,"Not applicable or no content cards")}
+ ${htmlTable("All New In comparison results",cmpRows,CMP_COLS,"Not applicable or no comparison results")}
+ <p class="footer">This is a self-contained offline HTML report. Use the search field in each section, expand or collapse sections, or print to PDF from the browser.</p></main>
+ <script>function filterReportTable(input){const q=input.value.toLowerCase();const tbody=input.closest('.report-section').querySelector('tbody');tbody.querySelectorAll('tr').forEach(tr=>{tr.style.display=tr.textContent.toLowerCase().includes(q)?'':'none';});}</script>
+ </body></html>`;
+ }
+ // HTTP 401 IMAGE CHECK (Script 2)
+ // ======================================================================
+ const results401 = [];
+
+function looksBlocked(status, bodyText, html) {
+ if (status === 429) return true;
+ const combined = `${bodyText || ""} ${html || ""}`;
+ return [/waf-akamai/i,/edgesuite\.net/i,/reference\s*#/i,/verify you are human/i,/unusual traffic/i,/too many requests/i,/temporarily blocked/i]
+ .some(p => p.test(combined));
+ }
+
+async function fetchProductPage(url, label) {
+ for (let attempt = 0; attempt <= CFG.imgRetries; attempt++) {
+ if (blocked) return { blockedNow: true };
+ try {
+ const response = await fetch(url, { credentials: "include", cache: "no-store", redirect: "follow" });
+ const html = await response.text();
+ const doc = new DOMParser().parseFromString(html, "text/html");
+ const bodyText = cleanText(doc.body?.innerText || "");
+ if (looksBlocked(response.status, bodyText, html)) {
+ blocked = true;
+ console.error("SITE/WAF BLOCK DETECTED | Context:", label, "| HTTP:", response.status, "| Stopping 401 phase.");
+ return { blockedNow: true };
+ }
+ if (!response.ok) throw new Error("HTTP " + response.status);
+ return { html, doc, blockedNow: false };
+ } catch (error) {
+ if (attempt < CFG.imgRetries) {
+ await sleep((attempt + 1) * 1000 + Math.random() * 500);
+ } else {
+ console.warn(label + ": " + error.message);
+ return { blockedNow: false, error: error.message };
+ }
+ }
+ }
+ }
+
+function extractDetailName(doc, fallback) {
+ for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
+ try {
+ const stack = [JSON.parse(script.textContent)].flat();
+ while (stack.length) {
+ const obj = stack.pop();
+ if (!obj || typeof obj !== "object") continue;
+ const type = obj["@type"];
+ const isProduct = type === "Product" || (Array.isArray(type) && type.includes("Product"));
+ if (isProduct && obj.name) {
+ const n = cleanText(obj.name);
+ if (n.length >= 3 && n.length <= 300) return n;
+ }
+ for (const child of Object.values(obj)) if (child && typeof child === "object") stack.push(child);
+ }
+ } catch {}
+ }
+ for (const sel of ["h1",'[itemprop="name"]','[data-testid*="product-name" i]','[class*="product-name" i]','[class*="productName"]']) {
+ for (const el of doc.querySelectorAll(sel)) {
+ const n = cleanText(el.textContent);
+ if (n.length >= 3 && n.length <= 300) return n;
+ }
+ }
+ return fallback || "NA";
+ }
+
+function normBusinessId(value) {
+ let t = cleanText(value).replace(/^product\s*(?:id|code)\s*:\s*/i, "").trim();
+ return (t.length < 3 || t.length > 50) ? "" : t;
+ }
+
+function extractProductId(doc, productUrl) {
+ for (const el of doc.querySelectorAll("main *, body *")) {
+ if (el.children.length > 3) continue;
+ const t = cleanText(el.textContent);
+ if (!/^product\s*(?:id|code)\s*:/i.test(t)) continue;
+ const id = normBusinessId(t.slice(t.indexOf(":") + 1));
+ if (id) return id;
+ }
+ for (const sel of ["[data-product-id]","[data-productid]","[data-product-code]","[data-productcode]",'[itemprop="sku"]']) {
+ for (const el of doc.querySelectorAll(sel)) {
+ for (const attr of ["data-product-id","data-productid","data-product-code","data-productcode","content","value"]) {
+ const id = normBusinessId(el.getAttribute(attr));
+ if (id) return id;
+ }
+ }
+ }
+ for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
+ try {
+ const stack = [JSON.parse(script.textContent)].flat();
+ while (stack.length) {
+ const obj = stack.pop();
+ if (!obj || typeof obj !== "object") continue;
+ if (obj.sku) { const id = normBusinessId(obj.sku); if (id) return id; }
+ for (const child of Object.values(obj)) if (child && typeof child === "object") stack.push(child);
+ }
+ } catch {}
+ }
+ const m = new URL(productUrl).pathname.match(/\/p\/(P\d+)/i) || productUrl.match(/(P\d{6,})/i);
+ return m ? m[1].toUpperCase() : "NA";
+ }
+
+async function checkFor401(imageUrl) {
+ if (!imageUrl) return { affected: false, reason: "IMAGE URL NOT FOUND" };
+ if (!isMandsAsset(imageUrl)) return { affected: false, reason: "NON-M&S ASSET" };
+ if (typeof window.__MNS_CHECK_401 === "function") {
+  try { return await window.__MNS_CHECK_401(imageUrl); } catch {}
+ }
+ try {
+ const response = await fetch(imageUrl, { method: "GET", cache: "no-store", credentials: "omit", redirect: "follow" });
+ const status = response.status;
+ try { await response.body?.cancel(); } catch {}
+ if (status === 401) return { affected: true, status, reason: "HTTP 401" };
+ return { affected: false, status, reason: "HTTP " + status };
+ } catch (error) {
+ return { affected: false, status: null, reason: "UNCONFIRMED: " + error.message };
+ }
+ }
+
+async function run401Phase() {
+ const products = [...byId.values()].map(r => ({
+ id: r.productID, name: r.productName || "NA", url: r.productURL, image: imgById.get(r.productID) || ""
+ }));
+ let cursor = 0, done = 0;
+
+ async function worker() {
+ while (cursor < products.length && !blocked && !stopRequested) {
+ const p = products[cursor++];
+ setProg("401 image check " + (++done) + " of " + products.length);
+ panel.querySelector("#bar").style.width = Math.min(100, done / products.length * 100) + "%";
+
+ const check = await checkFor401(p.image);
+ if (!check.affected) { await jitter(); continue; }
+
+ console.error(">>> HTTP 401 FOUND <<<", p.id, p.image);
+ let name = p.name, pid = p.id;
+ const detail = await fetchProductPage(p.url, "HTTP 401 product: " + name);
+ if (detail.blockedNow) return;
+ if (detail.doc) {
+ name = extractDetailName(detail.doc, name);
+ pid = extractProductId(detail.doc, p.url);
+ }
+ results401.push({
+ "Main Category": MAIN_CATEGORY_401,
+ "Subcategory": SUBCATEGORY_401,
+ "Product Name": name,
+ "Product ID": pid,
+ "Product URL": p.url
+ });
+ await jitter();
+ }
+ }
+
+ await Promise.all(Array.from({ length: Math.min(CFG.imgConcurrency, products.length) }, () => worker()));
+ }
+
+// ======================================================================
+ // LOAD MORE BUTTON (English / French / Greek)
+ // ======================================================================
+ const plainText = v => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+ const LOAD_MORE_RE = /(load more|show more|view more|see more|show next|view next|more products|voir plus|afficher plus|charger plus|plus de produits|produits suivants|voir les produits|afficher les produits|φορτωση περισσοτερων|φορτωστε περισσοτερα|περισσοτερα|εμφανιση περισσοτερων|δειτε περισσοτερα|επομενα προιοντα)/;
+
+function findLoadMore() {
+ const usable = el => {
+ const dis = el.disabled || el.getAttribute("aria-disabled") === "true";
+ const r = el.getBoundingClientRect();
+ return !dis && (el.offsetParent !== null || r.width > 0) && !el.closest(".plp-filter-dropdown");
+ };
+ const bySel = [...document.querySelectorAll('[class*="load-more" i],[class*="loadmore" i],[class*="show-more" i],[class*="view-more" i],[data-testid*="load-more" i],[data-testid*="show-more" i]')]
+ .filter(el => /^(button|a)$/i.test(el.tagName) || el.getAttribute("role") === "button")
+ .find(usable);
+ if (bySel) return bySel;
+ return [...document.querySelectorAll("button, a, [role=button]")].find(el => {
+ const t = plainText(el.innerText || el.textContent || "");
+ return t.length > 0 && t.length < 45 && LOAD_MORE_RE.test(t) && usable(el);
+ }) || null;
+ }
+
+// ======================================================================
+ // CONFIRM
+ // ======================================================================
+ if(!window.__MNS_AUTO_CONFIRM && !confirm(
+ "SCAN CURRENT PLP?\n\n"+
+ "Department: "+context.department+"\n"+
+ "Subcategory: "+context.plp+"\n"+
+ "Market: "+MARKET+"\n"+
+ "Rule: "+(rule?(rule.autoGenerated?"Auto-generated ("+(rule.acceptAny?"Mixed / acceptAny":rule.allow.join(", "))+")":"Configured"):"Not configured")+"\n"+
+ "Expected products: "+(exp??"Unknown")+
+ "\n\nThis single run will:\n"+
+ " 1. Validate filters\n"+
+ " 2. Load all products (one scroll pass)\n"+
+ " 3. Validate product relevance (title + PDP description)\n"+
+ " 4. Check main listing images for HTTP 401\n"+
+ (IS_CC_MARKET?" 5. Check content cards against the UK page ("+ukUrlFor()+")\n":"")+
+ (IS_NEWIN_COMPARE?" 6. Compare New In with UK Just Arrived (6 Brand filters on UK only) and check whether missing products exist in the other market\n":"")+
+ "\nContinue?"
+ )) {
+ panel.remove();
+ window._MNS_COMBINED_RUNNING=false;
+ return;
+ }
+
+// ======================================================================
+ // MAIN RUN
+ // ======================================================================
+ try {
+ // ---- 1. FILTERS ----
+ setProg("Validating filters...");
+ try { filterRows = await validateFilters(); }
+ catch (fe) { console.error("Filter validation failed", fe); }
+
+ // ---- 2. LOAD PRODUCTS (API-first fast path, with scroll fallback) ----
+ extract();
+
+ let stable=0, pc=-1, ph=-1, pn=-1, recovery=0, expHits=0;
+ let loadingCompletionReason="";
+
+ async function findApiUrl() {
+  const pick = () => window.__MNS_FIRST_API_URL || performance.getEntriesByType("resource").map(e=>e.name).find(u=>/startIdx=/i.test(u)) || "";
+  let found = pick();
+  if (found) return found;
+  const cs = cards();
+  if (cs.length) {
+   try { cs[cs.length - 1].c.scrollIntoView({ block: "center" }); } catch(e) {}
+   for (let w = 0; w < 10; w++) {
+    await sleep(200);
+    found = pick();
+    if (found) return found;
+   }
+  }
+  return "";
+ }
+
+ if (exp !== null && exp > 0 && cards().length >= exp) {
+  loadingCompletionReason = "All " + cards().length + " of " + exp + " products already loaded on initial page";
+  log(loadingCompletionReason);
+ } else if (CFG.apiPagination) {
+  const initialDomCards = cards().length;
+  const tpl = await findApiUrl();
+  if (tpl) {
+   try {
+    const baseU = new URL(tpl);
+    const firstStart = Number(baseU.searchParams.get("startIdx")) || 36;
+    const pageSize = 36;
+    const firstPage = Number(baseU.searchParams.get("page")) || 1;
+    apiCardsTotal = initialDomCards;
+    usedApiPagination = true;
+
+    const offsets = [];
+    if (exp !== null && exp > firstStart) {
+     for (let idx = firstStart; idx < exp; idx += pageSize) offsets.push(idx);
+    } else if (exp === null) {
+     for (let idx = firstStart; idx <= firstStart + pageSize * 30; idx += pageSize) offsets.push(idx);
+    }
+
+    if (offsets.length) {
+     let cur = 0, donePages = 0, stopSeq = false;
+     async function apiWorker() {
+      while (cur < offsets.length && !stopRequested && !stopSeq) {
+       const idx = offsets[cur++];
+       const pgNum = firstPage + Math.round((idx - firstStart) / pageSize);
+       const apiUrl = tpl
+        .replace(/([?&]page=)\d+/i, "$1" + pgNum)
+        .replace(/([?&]startIdx=)\d+/i, "$1" + idx)
+        .replace(/(selectedUrl=[^&]*)/i, "selectedUrl=" + encodeURIComponent(encodeURIComponent(baseU.pathname + "?page=" + pgNum + "&startIdx=" + idx)));
+       let fragCards = [];
+       for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+         const res = await fetch(apiUrl, { credentials: "include", headers: { "X-Requested-With": "XMLHttpRequest" } });
+         if (!res.ok) {
+          if (attempt < 2) { await sleep(350 * (attempt + 1)); continue; }
+          if (exp === null) stopSeq = true;
+          break;
+         }
+         const html = await res.text();
+         const doc = new DOMParser().parseFromString(html, "text/html");
+         fragCards = cards(doc);
+         if (fragCards.length) {
+          apiCardsTotal += fragCards.length;
+          extract(doc);
+          break;
+         }
+         if (exp === null) { stopSeq = true; break; }
+         if (attempt < 2) await sleep(350 * (attempt + 1));
+        } catch(e) {
+         if (attempt === 2) console.warn("[M&S API Pagination]", idx, e);
+         else await sleep(350 * (attempt + 1));
+        }
+       }
+       donePages++;
+       setProg("API loading page " + donePages + " of " + offsets.length + " | unique IDs: " + byId.size);
+       panel.querySelector("#bar").style.width = exp !== null && exp > 0 ? Math.min(100, loaded() / exp * 100) + "%" : "0%";
+      }
+     }
+     await Promise.all(Array.from({ length: Math.min(CFG.apiConcurrency || 6, offsets.length) }, () => apiWorker()));
+    }
+    if (exp !== null && exp > 0 && loaded() < loadTarget) {
+     usedApiPagination = false;
+     loadingCompletionReason = "";
+     log("API pagination reached " + loaded() + "/" + exp + " (<97%); continuing with fast scroll for remaining products");
+    } else {
+     loadingCompletionReason = "API pagination loaded " + apiCardsTotal + " cards (" + byId.size + " unique IDs)";
+     log(loadingCompletionReason);
+    }
+   } catch (apiErr) {
+    console.warn("[M&S API Pagination] Falling back to scroll:", apiErr);
+    usedApiPagination = false;
+   }
+  }
+ }
+
+ while(!usedApiPagination&&rounds<CFG.maxRounds&&!stopRequested) {
+ rounds++;
+
+ const se=document.scrollingElement||document.documentElement;
+ const beforeHeight=se.scrollHeight;
+ const maxY=Math.max(0,beforeHeight-window.innerHeight);
+ const targetY=Math.min(window.scrollY+CFG.scrollStep,maxY);
+
+ window.scrollTo({top:targetY,behavior:"auto"});
+ await sleep(CFG.scrollDelay);
+ extract();
+
+ let clickedLoadMore=false;
+ const more=findLoadMore();
+
+ if(more) {
+ try { more.scrollIntoView({block:"center"}); } catch(e) {}
+ more.click();
+ clickedLoadMore=true;
+ setProg("Load More clicked. Waiting for products...");
+ await sleep(CFG.endPause);
+ extract();
+ }
+
+ const afterHeight=se.scrollHeight;
+ const currentUnique=byId.size;
+ const currentCards=cards().length;
+ const atBottom=window.innerHeight+window.scrollY>=afterHeight-25;
+
+ if(atBottom&&!clickedLoadMore) {
+ window.scrollTo({top:Math.max(0,afterHeight-window.innerHeight-500),behavior:"auto"});
+ await sleep(300);
+ window.scrollTo({top:Math.max(0,afterHeight-window.innerHeight),behavior:"auto"});
+ await sleep(CFG.endPause);
+ extract();
+ }
+
+ const noChange=currentUnique===pc&&afterHeight===ph&&currentCards===pn;
+ stable=noChange?stable+1:0;
+
+ pc=byId.size;
+ ph=se.scrollHeight;
+ pn=cards().length;
+
+ setProg(
+ "Loading: occurrences "+rows.length+(exp!==null?" / "+exp:"")+
+ " | unique IDs: "+byId.size+" | round: "+rounds+" | unchanged: "+stable
+ );
+ panel.querySelector("#bar").style.width=exp!==null&&exp>0?Math.min(100,loaded()/exp*100)+"%":"0%";
+
+ // stop on expected count only when the count is no longer growing (guards against a wrong "expected" number)
+ if(exp!==null&&exp>0&&loaded()>=exp) {
+ expHits=noChange?expHits+1:0;
+ if(expHits>=2) {
+ loadingCompletionReason="Reached "+loaded()+" of "+exp+" ("+Math.round(loaded()/exp*100)+"%) and loading stopped growing";
+ log(loadingCompletionReason,byId.size,"/",exp,"| Occurrences:",rows.length);
+ break;
+ }
+ }
+
+ if(atBottom&&stable>=CFG.stableCompletionChecks) {
+ // still short of the expected count: retry a few times before giving up
+ if(exp!==null&&exp>0&&loaded()<exp&&recovery<CFG.maxRecovery) {
+ recovery++;
+ setProg("Stalled at "+loaded()+" / "+exp+" ("+Math.round(loaded()/exp*100)+"%). Attempt "+recovery+" of "+CFG.maxRecovery+"...");
+ window.scrollTo({top:0,behavior:"auto"});
+ await sleep(800);
+ window.scrollTo({top:se.scrollHeight,behavior:"auto"});
+ await sleep(4000);
+ const m=findLoadMore();
+ if(m) { try { m.scrollIntoView({block:"center"}); } catch(e) {} m.click(); await sleep(CFG.endPause+2000); }
+ extract();
+ stable=0;
+ continue;
+ }
+ loadingCompletionReason=(exp!==null&&exp>0)
+ ? "Could not reach 100%: stopped at "+loaded()+" of "+exp+" ("+Math.round(loaded()/exp*100)+"%) after "+recovery+" extra attempt(s)"+(loaded()>=loadTarget?" - accepted (>= "+Math.round(CFG.coverageTarget*100)+"%)":" - BELOW "+Math.round(CFG.coverageTarget*100)+"%")
+ : "Page stable at bottom; continuing with collected products";
+ log(loadingCompletionReason,{
+ expected:exp, occurrences:rows.length, uniqueIDs:byId.size,
+ missingUnique:exp!==null?Math.max(0,exp-byId.size):null,
+ duplicateOccurrences:rows.length-byId.size, domCards:currentCards
+ });
+ break;
+ }
+ }
+
+ extract();
+
+ if(exp!==null&&byId.size<exp&&!stopRequested&&!loadingCompletionReason) {
+ console.warn("SAFETY LIMIT REACHED BEFORE EXPECTED COUNT:",byId.size,"unique /",exp,"expected | Occurrences:",rows.length);
+ }
+
+ // ---- 2a. REPAIR: cards that are on the page but were not captured (e.g. not rendered yet when scrolled past) ----
+ async function repairMissing() {
+ if (usedApiPagination) return;
+ for(let pass=1;pass<=3&&!stopRequested;pass++) {
+ const miss=cards().filter(x=>!processedCards.has(x.c));
+ if(!miss.length) return;
+ log("Repair pass",pass,"- cards not captured:",miss.length);
+ let fixed=0;
+ for(let i=0;i<miss.length&&!stopRequested;i++) {
+ setProg("Repair pass "+pass+": card "+(i+1)+" of "+miss.length);
+ try { miss[i].c.scrollIntoView({block:"center"}); } catch(e) {}
+ await sleep(pass===1?(CFG.repairDelay??500):Math.min(1500,(CFG.repairDelay??500)*3));
+ extract();
+ if(processedCards.has(miss[i].c)) fixed++;
+ }
+ log("Repair pass",pass,"- fixed:",fixed,"of",miss.length);
+ if(!fixed&&pass>=2) return;
+ }
+ }
+ await repairMissing();
+
+ // ---- 2b. FALLBACK: still short of the expected count -> read ?page=N HTML pages ----
+ if(!usedApiPagination&&exp!==null&&exp>0&&loaded()<exp&&!stopRequested) {
+ log("Still short after scrolling:",byId.size,"/",exp,"- trying page-by-page HTML fallback");
+ let zeroRun=0;
+ for(let pg=2;pg<=200&&loaded()<exp&&!stopRequested;pg++) {
+ setProg("Fallback page "+pg+" | unique IDs: "+byId.size+" / "+exp);
+ let html="";
+ try {
+ const u=new URL(location.href);
+ u.searchParams.set("page",pg);
+ const res=await fetch(u.href,{credentials:"include",cache:"no-store"});
+ if(!res.ok) return;
+ html=await res.text();
+ } catch(e) { break; }
+ const d=new DOMParser().parseFromString(html,"text/html");
+ if(!cards(d).length)break;
+ const before=byId.size;
+ extract(d);
+ log("Fallback page",pg,"| new unique IDs:",byId.size-before);
+ zeroRun=byId.size===before?zeroRun+1:0;
+ if(zeroRun>=3)break;
+ if(CFG.fallbackDelay) await sleep(CFG.fallbackDelay);
+ }
+ extract();
+ }
+
+ if(exp!==null&&exp>0) {
+ const pct=Math.round(loaded()/exp*100);
+ log("LOAD RESULT:",loadingCompletionReason||"n/a");
+ log("PRODUCT LOAD COVERAGE:","cards on page",cards().length,"| occurrences",rows.length,"| unique IDs",byId.size,"| expected",exp,"("+pct+"%)");
+ if(loaded()<loadTarget) console.warn("[M&S Combined] Loaded only "+pct+"% of expected products. Zero-link cards:",zero.length);
+ setProg("Loaded "+loaded()+" of "+exp+" ("+pct+"%), "+byId.size+" unique IDs. Moving to next checks...");
+ if(CFG.postLoadPause) await sleep(CFG.postLoadPause);
+ }
+
+ // Recover a real PDP URL for cards that expose a product ID but no product anchor.
+ // Uses the site's own search endpoint, then validates the exact ID before accepting the URL.
+ async function recoverPdpUrlFromProductId(productId) {
+ const raw=normalizeProductCode(cleanText(productId));
+ if(!raw) return "";
+ const target=raw.toLowerCase();
+ const targetNumeric=(raw.match(/\d{6,}/)||[""])[0];
+ const searchUrl=location.origin + LOCALE_PREFIX + "/search?searchTerm=" + encodeURIComponent(raw);
+ try {
+ const res=await fetch(searchUrl,{credentials:"include",cache:"no-store",redirect:"follow"});
+ if(!res.ok) return "";
+ // Search can occasionally redirect straight to PDP.
+ const finalUrl=res.url||"";
+ if(/\/p\//i.test(finalUrl)) {
+ const fid=((finalUrl.match(PID_IN_HREF)||[])[1]||"").toLowerCase();
+ if(fid===target || (targetNumeric && fid.includes(targetNumeric))) return finalUrl;
+ }
+ const html=await res.text();
+ const doc=new DOMParser().parseFromString(html,"text/html");
+ const anchors=[...doc.querySelectorAll('a[href*="/p/"]')];
+ for(const a of anchors) {
+ const href=a.getAttribute("href")||"";
+ const mid=((href.match(PID_IN_HREF)||[])[1]||"").toLowerCase();
+ if(mid===target || (targetNumeric && mid.includes(targetNumeric))) {
+ return new URL(href,location.origin).href;
+ }
+ }
+ // Last fallback: exact ID may be present in nearby search-result HTML even when the anchor parser misses it.
+ const esc=raw.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ const m=html.match(new RegExp('href=["\\\']([^"\\\']*\\/p\\/[^"\\\']*'+esc+'[^"\\\']*)["\\\']','i'));
+ return m ? new URL(m[1].replace(/&amp;/g,"&"),location.origin).href : "";
+ } catch(e) {
+ console.warn("[M&S] PDP URL recovery failed for",raw,e);
+ return "";
+ }
+ }
+
+ // ---- 2c. PRODUCT COUNT VALIDATION: displayed number vs products actually listed ----
+ {
+ const allCards=cards();
+ const cardsNow=usedApiPagination?Math.max(allCards.length,apiCardsTotal):allCards.length;
+ const stillMissing=allCards.filter(x=>!processedCards.has(x.c));
+ for (const x of stillMissing) {
+ const as=[...x.c.querySelectorAll("a")];
+ const cardText=cleanText(x.c.innerText);
+ const cardHtml=x.c.outerHTML.replace(/\s+/g," ");
+ const fakeAnchor=x.c.querySelector("a")||document.createElement("a");
+ const name=productName(fakeAnchor,x.c)||cardText.slice(0,160);
+ let pid="";
+ for(const el of [x.c,...x.c.querySelectorAll("[data-product-id],[data-productid],[data-product-code],[data-productcode],[data-pid],[data-sku]")]) {
+ for(const attr of ["data-product-id","data-productid","data-product-code","data-productcode","data-pid","data-sku"]) {
+ const v=cleanText(el.getAttribute?.(attr));
+ if(v) { pid=v; break; }
+ }
+ if(pid) break;
+ }
+ if(!pid) {
+ const m=cardHtml.match(/(?:product(?:Id|ID|Code)|sku|pid)[^A-Za-z0-9]{0,20}([A-Za-z]*\d{6,})/i);
+ if(m) pid=m[1].toUpperCase();
+ }
+ uncapturedRows.push({
+ "Card Position":allCards.indexOf(x)+1, "Card Key":x.key, "Link Count":as.length,
+ "First Hrefs":as.slice(0,3).map(a=>a.getAttribute("href")||"").join(" | "),
+ "Card Text":cardText.slice(0,200),
+ "Card HTML":cardHtml.slice(0,300)
+ });
+ const recoveredUrl=pid ? await recoverPdpUrlFromProductId(pid) : "";
+ rows.push({
+ mainCategory:context.department, PLP_URL:location.href, subcategory:context.plp,
+ productName:name, productID:pid, productURL:recoveredUrl,
+ status:recoveredUrl ? "RECOVERED" : "UNCAPTURED",
+ reason:recoveredUrl
+ ? "Product URL recovered from M&S search using Product ID because the PLP card had no valid product link"
+ : (pid
+ ? "Product ID was available, but no matching M&S PDP URL could be recovered"
+ : "Product card found on PLP but no valid product link or Product ID could be extracted after repair pass"),
+ _unresolved:false
+ });
+ if(recoveredUrl) console.log("[M&S] Recovered PDP URL",pid,recoveredUrl);
+ }
+ const uniqueNumeric=new Set([...byId.keys()].map(pidKey)).size;
+ const diff=exp!==null?exp-cardsNow:"";
+ let st, why;
+ if(exp===null) { st="NO_DISPLAYED_COUNT"; why="Could not read the results count from the page"; }
+ else if(cardsNow===exp) { st="MATCH"; why="Product cards listed on the page equal the displayed count"; }
+ else if(cardsNow>exp) { st="MORE_THAN_DISPLAYED"; why="Page lists "+(cardsNow-exp)+" more product cards than the displayed count"; }
+ else {
+ st="FEWER_THAN_DISPLAYED";
+ why="Page lists "+(exp-cardsNow)+" fewer product cards than the displayed count"+
+ (/Reached/.test(loadingCompletionReason)?"":" (loading did not reach 100%, so some may simply not be loaded yet)");
+ }
+ if(stillMissing.length) why+="; "+stillMissing.length+" listed card(s) could not be captured even after the repair pass - see MNS_Uncaptured_Cards CSV";
+ if(rows.length>byId.size) why+="; "+(rows.length-byId.size)+" cards repeat a product ID already listed ("+byId.size+" unique IDs)";
+ countRows.push({
+ "Department":context.department, "Subcategory":context.plp, "Market":MARKET, "PLP_URL":location.href,
+ "Displayed Count":exp??"", "Product Cards Loaded":cardsNow, "Product Link Occurrences":rows.length,
+ "Unique Product IDs":byId.size, "Unique Numeric IDs":uniqueNumeric, "Cards Without Product Link":stillMissing.length,
+ "Difference (Displayed - Cards)":diff, "Status":st, "Load Result":loadingCompletionReason||"n/a", "Reason":why
+ });
+ log("COUNT VALIDATION:",countRows[0]);
+ }
+
+ // ---- 3. PDP RELEVANCE CHECK ----
+ setProg("Loading done: "+byId.size+" unique IDs. Preparing PDP checks...");
+
+ const todoMap=new Map();
+ rows.filter(r=>r._unresolved&&r.productURL).forEach(r=>{
+ if(!todoMap.has(r.productID))todoMap.set(r.productID,r);
+ });
+ const todo=[...todoMap.values()];
+ const rowsById=new Map();
+ rows.forEach(r=>{
+ if(!rowsById.has(r.productID))rowsById.set(r.productID,[]);
+ rowsById.get(r.productID).push(r);
+ });
+
+ let pdpCursor=0, pdpDone=0;
+
+ async function pdpWorker() {
+ while(!stopRequested) {
+ const i=pdpCursor++;
+ if(i>=todo.length)return;
+ const sourceRow=todo[i];
+ const cacheKey=sourceRow.productID||sourceRow.productURL;
+ let fromCache=pdpCache.has(cacheKey);
+ if(!fromCache && typeof window.__MNS_GET_PDP_DESC==="function"){
+  try { fromCache=!!(await window.__MNS_GET_PDP_DESC(cacheKey)); } catch(e) {}
+ }
+ setProg("Checking unique PDPs "+(pdpDone+1)+" of "+todo.length+" (3-worker mode)");
+ panel.querySelector("#bar").style.width=Math.min(100,(pdpDone+1)/Math.max(1,todo.length)*100)+"%";
+
+ const v=await checkPDP(sourceRow);
+
+ (rowsById.get(sourceRow.productID)||[sourceRow]).forEach(target=>{
+ const duplicate=target.reason.startsWith("Duplicate product ID;");
+ target.status=v.status;
+ target.reason=(duplicate?"Duplicate product ID; ":"")+v.reason;
+ });
+
+ pdpDone++;
+ if(CFG.pdpDelay && !fromCache)await sleep(CFG.pdpDelay);
+ }
+ }
+
+ await Promise.all(Array.from({length:Math.min(CFG.pdpConcurrency||3,todo.length)},()=>pdpWorker()));
+
+ // ---- 3b. AI VERIFICATION LAYER (only MISMATCH/UNRESOLVED, or Home/Offers/Christmas) ----
+ const isNonApparelAiCat = /\b(home|offers?|christmas)\b/i.test(context.department) || /\b(home|offers?|christmas)\b/i.test(context.plp);
+ if (typeof window.__MNS_AI_VERIFY === "function" && !stopRequested) {
+  let aiItems = [];
+  let aiMode = "";
+  if (isNonApparelAiCat) {
+   aiMode = "non_apparel";
+   aiItems = [...byId.values()].map(r => ({
+    productID: r.productID,
+    productName: r.productName,
+    reason: r.reason,
+    description: "",
+    imageUrl: imgById.get(r.productID) || ""
+   }));
+  } else {
+   aiMode = "mismatch_only";
+   const misMap = new Map();
+   rows.filter(r => r.status === "MISMATCH").forEach(r => {
+    if (!misMap.has(r.productID)) misMap.set(r.productID, r);
+   });
+   for (const r of misMap.values()) {
+    let desc = "";
+    if (typeof window.__MNS_GET_PDP_DESC === "function") {
+     try { const c = await window.__MNS_GET_PDP_DESC(r.productID || r.productURL); desc = c?.cleaned || ""; } catch {}
+    }
+    aiItems.push({
+     productID: r.productID,
+     productName: r.productName,
+     reason: r.reason,
+     description: desc,
+     imageUrl: imgById.get(r.productID) || ""
+    });
+   }
+  }
+  if (aiItems.length) {
+   if (aiMode === "non_apparel") {
+    const aiCap = CFG.maxAiItemsPerCategory > 0 ? CFG.maxAiItemsPerCategory : Infinity;
+    if (aiItems.length > aiCap) {
+     log("Capping AI visual checks to " + aiCap + " of " + aiItems.length + " items for " + context.department + " > " + context.plp);
+     aiItems = aiItems.slice(0, aiCap);
+    }
+   }
+   setProg("AI visual check on " + aiItems.length + " " + (aiMode === "non_apparel" ? "Home/Offers/Christmas" : "mismatch/unresolved") + " product(s)...");
+   try {
+    const aiRes = await window.__MNS_AI_VERIFY({
+     mode: aiMode,
+     market: MARKET,
+     department: context.department,
+     subcategory: context.plp,
+     items: aiItems
+    });
+    if (aiRes && typeof aiRes === "object") {
+     for (const [pid, decision] of Object.entries(aiRes)) {
+      (rowsById.get(pid) || []).forEach(target => {
+       target.aiVisualStatus = decision.aiVisualStatus || "";
+       target.aiVisualReason = decision.aiVisualReason || "";
+      });
+     }
+    }
+   } catch (aiErr) {
+    console.warn("[M&S AI Verify]", aiErr);
+   }
+  }
+ }
+
+ if (rule?.autoGenerated && typeof window.__MNS_AI_DRAFT_RULE === "function" && byId.size && !stopRequested) {
+  try {
+   await window.__MNS_AI_DRAFT_RULE({
+    market: MARKET,
+    department: context.department,
+    subcategory: context.plp,
+    url: location.href,
+    sampleProducts: [...byId.values()].slice(0, 15).map(r => ({ productID: r.productID, productName: r.productName })),
+    knownTypes: Object.keys(TYPES)
+   });
+  } catch (draftErr) {
+   console.warn("[M&S AI Draft Rule]", draftErr);
+  }
+ }
+
+ // ---- 4. HTTP 401 IMAGE CHECK ----
+ if (CFG.run401Check && !stopRequested) {
+ await run401Phase();
+ }
+
+ // ---- 5. CONTENT CARD CHECK (FR / GR -> UK) ----
+ if (IS_CC_MARKET && frCards.length && !stopRequested) {
+ await runContentCardPhase();
+ }
+
+ // ---- 6. NEW IN (FR/GR) vs UK JUST ARRIVED (Brand filter on UK only) ----
+ if (IS_NEWIN_COMPARE && !stopRequested) {
+ await runNewInComparePhase();
+ }
+
+} catch(e) {
+ scanError=e.message||String(e);
+ log(e);
+
+} finally {
+ rows.forEach(r=>delete r._unresolved);
+
+ const date=new Date().toISOString().slice(0,10);
+
+ // OUTPUT 1: PLP relevance
+ downloadCsv(
+ rows,
+ ["mainCategory","PLP_URL","subcategory","productName","productID","productURL","status","reason","aiVisualStatus","aiVisualReason"],
+ "MNS_Universal_PLP_Validation_"+date+".csv"
+ );
+
+ const scheduleExport = (fn, delay) => typeof window.__MNS_ON_EXPORT === "function" ? fn() : setTimeout(fn, delay);
+
+ // OUTPUT 2: Filters
+ if (filterRows.length) {
+ scheduleExport(()=>downloadCsv(filterRows,FILTER_COLS,"MNS_Filter_Validation_"+date+".csv"),1200);
+ console.log("FILTER ISSUES",filterRows.filter(r=>r.status==="DUPLICATE"));
+ }
+
+ // OUTPUT 2b: product count validation
+ // Processing retained; separate CSV download intentionally disabled.
+ if (countRows.length) {
+ console.table(countRows);
+ }
+
+ // OUTPUT 2c: cards without an original product link
+ // Processing retained and rows feed Universal PLP output; separate CSV download intentionally disabled.
+ if (uncapturedRows.length) {
+ console.table(uncapturedRows);
+ }
+
+ // OUTPUT 3: HTTP 401 (only if found)
+ const seen401=new Set();
+ const final401=results401.filter(r=>{
+ const k=[r["Product ID"],r["Product URL"]].join("||");
+ if(seen401.has(k))return false;
+ seen401.add(k);
+ return true;
+ });
+
+ if (final401.length) {
+ scheduleExport(()=>downloadCsv(
+ final401,
+ ["Main Category","Subcategory","Product Name","Product ID","Product URL"],
+ "M&S_"+safeFilename(MAIN_CATEGORY_401)+"_"+safeFilename(SUBCATEGORY_401)+(blocked||stopRequested?"_HTTP401_PARTIAL.csv":"_HTTP401.csv")
+ ),2400);
+ console.table(final401);
+ }
+
+ // OUTPUT 4: Content card UK check (only if content cards were found on FR/GR)
+ if (ccRows.length) {
+ scheduleExport(()=>downloadCsv(ccRows,CC_COLS,"MNS_ContentCard_UK_Check_"+date+".csv"),3600);
+ console.table(ccRows);
+ }
+
+ // OUTPUT 5: New In vs UK Just Arrived product comparison (only on FR/GR New In)
+ if (cmpRows.length) {
+ scheduleExport(()=>downloadCsv(cmpRows,CMP_COLS,"MNS_NewIn_UK_Product_Comparison.csv"),4800);
+ console.table(cmpRows.filter(r=>r.Status!=="MATCHED").slice(0,200));
+ }
+ // OUTPUT 6: one self-contained HTML dashboard covering every result and error dataset.
+ if (!CFG.skipPerCategoryHtml) {
+ try {
+ const htmlReport=generateHtmlReport(final401,date);
+ scheduleExport(()=>downloadHtmlReport(
+ htmlReport,
+ "MNS_Complete_Validation_Report_"+safeFilename(context.department)+"_"+safeFilename(context.plp)+"_"+date+(blocked||stopRequested?"_PARTIAL":"")+".html"
+ ),6000);
+ } catch (htmlError) {
+ console.error("[M&S HTML Report] Could not generate HTML report",htmlError);
+ if(!scanError) scanError="HTML report generation failed: "+(htmlError.message||String(htmlError));
+ }
+ }
+
+ const rel=rows.filter(r => r.status === "RELEVANT");
+ const mis=rows.filter(r => r.status === "MISMATCH");
+ const aiVisMisRaw=rows.filter(r => r.aiVisualStatus === "MISMATCH");
+ // Deduplicate AI visual mismatches by productID to avoid counting the same product multiple times
+ const aiVisMisMap = new Map();
+ for (const r of aiVisMisRaw) {
+  if (r.productID && !aiVisMisMap.has(r.productID)) {
+   aiVisMisMap.set(r.productID, r);
+  }
+ }
+ const aiVisMis = Array.from(aiVisMisMap.values());
+ const cmpCount=s=>cmpRows.filter(r=>r.Status===s).length;
+
+ console.table([
+ {Metric:"Department",Value:context.department},
+ {Metric:"PLP",Value:context.plp},
+ {Metric:"Market",Value:MARKET},
+ {Metric:"Expected",Value:exp??"Unknown"},
+ {Metric:"Occurrences",Value:rows.length},
+ {Metric:"Unique IDs",Value:byId.size},
+ {Metric:"Load coverage",Value:exp?Math.round(loaded()/exp*100)+"%":"Unknown"},
+ {Metric:"Relevant",Value:rel.length},
+ {Metric:"Mismatch",Value:mis.length},
+ {Metric:"Duplicates",Value:rows.length-byId.size},
+ {Metric:"PDPs checked",Value:pdpCache.size},
+ {Metric:"Zero-link cards",Value:zero.length},
+ {Metric:"Filter rows",Value:filterRows.length},
+ {Metric:"Images checked",Value:imgById.size},
+ {Metric:"HTTP 401 products",Value:final401.length},
+ {Metric:"Content cards (FR/GR)",Value:frCards.length},
+ {Metric:"Content cards NOT fully in UK",Value:ccRows.filter(r=>r.status!=="PRESENT_IN_UK").length},
+ {Metric:"New In compare: MATCHED",Value:cmpCount("MATCHED")},
+ {Metric:"New In compare: MISSING_IN_UK",Value:cmpCount("MISSING_IN_UK")},
+ {Metric:"New In compare: MISSING_IN_UK (UNVERIFIED)",Value:cmpCount("MISSING_IN_UK (UNVERIFIED)")},
+ {Metric:"New In compare: Present in UK, But Missing in New In",Value:cmpCount("Present in UK, But Missing in New In")},
+ {Metric:"New In compare: MISSING_IN_"+MARKET,Value:cmpCount("MISSING_IN_"+MARKET)},
+ {Metric:"New In compare: MISSING_IN_"+MARKET+" (UNVERIFIED)",Value:cmpCount("MISSING_IN_"+MARKET+" (UNVERIFIED)")},
+ {Metric:"New In compare: Present in "+MARKET+", But Missing in New In",Value:cmpCount("Present in "+MARKET+", But Missing in New In")},
+ {Metric:"WAF blocked",Value:blocked},
+ {Metric:"Error",Value:scanError||"None"}
+ ]);
+ console.log("ALL",rows);
+ console.log("MISMATCHES",mis);
+ console.log("ZERO-LINK CARDS",zero);
+
+ setProg(
+ (stopRequested?"Stopped. Partial CSVs and HTML report downloaded.":scanError?"Completed with error. CSVs and HTML report downloaded.":"Completed. CSVs and HTML report downloaded.")+
+ " Unique IDs: "+byId.size+" | 401s: "+final401.length+(IS_CC_MARKET?" | Content cards: "+frCards.length:"")+(blocked?" | WAF block hit":"")
+ );
+ panel.querySelector("#bar").style.width="100%";
+ panel.querySelector("#stop").textContent="CLOSE";
+ panel.querySelector("#stop").onclick=()=>panel.remove();
+
+ window._MNS_COMBINED_RUNNING=false;
+ if (typeof window.__MNS_ON_COMPLETE === "function") {
+  const payload = {
+   department: context.department,
+   plp: context.plp,
+   market: MARKET,
+   expected: exp,
+   uniqueIds: byId.size,
+   occurrences: rows.length,
+   mismatches: mis.length,
+   aiVisualMismatches: aiVisMis.length,
+   http401: final401.length,
+   blocked,
+   error: scanError || null
+  };
+  if (CFG.includeDatasets) {
+   payload.datasets = {
+    productIssues: rows.filter(r => r.status !== "RELEVANT" || /^Duplicate product ID;/.test(r.reason || "")),
+    aiVisualIssues: aiVisMis, // Use deduplicated AI visual mismatches
+    filterIssues: filterRows.filter(r => r.status === "DUPLICATE"),
+    countRows,
+    uncapturedRows: uncapturedRows.map(u => ({ Department: context.department, Subcategory: context.plp, ...u })),
+    final401,
+    ccIssues: ccRows.filter(r => r.status !== "PRESENT_IN_UK"),
+    cmpIssues: cmpRows.filter(r => r.Status !== "MATCHED"),
+    cmpUnverified: cmpRows.filter(r => r.Status.includes("(UNVERIFIED)")),
+    zeroRows: zero.map(z => ({ Department: context.department, Subcategory: context.plp, Card: z.card, Text: z.text })),
+    stats: {
+     totalProducts: rows.length,
+     relevant: rel.length,
+     mismatches: mis.length,
+     aiVisualMismatches: aiVisMis.length,
+     duplicates: rows.length - byId.size,
+     filtersTotal: filterRows.length,
+     filterIssues: filterRows.filter(r => r.status === "DUPLICATE").length,
+     imagesChecked: imgById.size,
+     http401: final401.length,
+     ccTotal: ccRows.length,
+     ccIssues: ccRows.filter(r => r.status !== "PRESENT_IN_UK").length,
+     cmpTotal: cmpRows.length,
+     cmpIssues: cmpRows.filter(r => r.Status !== "MATCHED").length,
+     cmpUnverified: cmpRows.filter(r => r.Status.includes("(UNVERIFIED)")).length,
+     coveragePct: exp ? Math.round(loaded() / exp * 100) : null
+    }
+   };
+  }
+  window.__MNS_ON_COMPLETE(payload);
+ }
+}
+})();

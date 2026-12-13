@@ -1,0 +1,5 @@
+node_modules/
+reports/
+.env
+mns_validator.sqlite
+pending-rules.json
